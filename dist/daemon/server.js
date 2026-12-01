@@ -109,6 +109,14 @@ export class DaemonServer {
                 case 'status': {
                     return { success: true, data: { activeBrowser: this.engine.activeBrowser } };
                 }
+                case 'wait-for': {
+                    const { selector, timeout = 30000 } = req.payload || {};
+                    if (!selector) {
+                        return { success: false, error: 'wait-for requires selector in payload' };
+                    }
+                    await this.engine.waitForSelector(selector, timeout);
+                    return { success: true, data: { selector, waited: true } };
+                }
                 case 'stop': {
                     await this.engine.close();
                     return { success: true, data: { stopped: true } };

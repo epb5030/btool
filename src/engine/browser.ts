@@ -243,7 +243,7 @@ export class BrowserEngine {
     }
   }
 
-  async click(target: string): Promise<void> {
+  async click(target: string, waitForMs = 0): Promise<void> {
     const isId = /^\d+$/.test(target.trim());
     const selector = isId ? `[data-btool-id="${target.trim()}"]` : target;
     const script = `
@@ -256,6 +256,39 @@ export class BrowserEngine {
       })()
     `;
     await this.evaluate(script);
+    if (waitForMs > 0) {
+      await new Promise((r) => setTimeout(r, waitForMs));
+    }
+  }
+
+  async waitForSelector(selector: string, timeoutMs = 30000): Promise<void> {
+    const script = `
+      (() => {
+        return new Promise((resolve) => {
+          const selector = ${JSON.stringify(selector)};
+          const start = Date.now();
+          const timeout = ${timeoutMs};
+
+          const check = () => {
+            const el = document.querySelector(selector);
+            if (el) {
+              resolve({ found: true, selector });
+              return;
+            }
+            if (Date.now() - start > timeout) {
+              resolve({ found: false, selector, timedOut: true });
+              return;
+            }
+            requestAnimationFrame(check);
+          };
+          check();
+        });
+      })()
+    `;
+    const result = await this.evaluate(script);
+    if (!result || !result.found) {
+      throw new Error(`Timeout waiting for selector: ${selector}`);
+    }
   }
 
   async fill(target: string, value: string): Promise<void> {

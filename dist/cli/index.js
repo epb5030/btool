@@ -22,6 +22,7 @@ export async function handleCLI(args) {
             let browser = 'zen';
             let headless = true;
             let profile;
+            let port = 9222;
             for (let i = 1; i < args.length; i++) {
                 if (args[i] === '--browser' && args[i + 1]) {
                     browser = args[++i];
@@ -34,6 +35,9 @@ export async function handleCLI(args) {
                 }
                 else if (args[i] === '--profile' && args[i + 1]) {
                     profile = args[++i];
+                }
+                else if (args[i] === '--port' && args[i + 1]) {
+                    port = parseInt(args[++i], 10);
                 }
             }
             if (!DaemonClient.isRunning()) {
@@ -54,7 +58,7 @@ export async function handleCLI(args) {
             }
             const res = await DaemonClient.send({
                 action: 'start',
-                payload: { browser, headless, profile }
+                payload: { browser, headless, profile, port }
             });
             if (res.success) {
                 console.log(`✓ Started session with ${browser} (headless: ${headless})`);
@@ -225,13 +229,41 @@ export async function handleCLI(args) {
         }
         case 'click': {
             const selector = args[1];
+            let waitForMs = 0;
+            for (let i = 2; i < args.length; i++) {
+                if ((args[i] === '--wait-for' || args[i] === '-w') && args[i + 1]) {
+                    waitForMs = parseInt(args[++i], 10);
+                }
+            }
             if (!selector) {
-                console.error('Usage: btool click <selector>');
+                console.error('Usage: btool click <selector> [--wait-for <ms>]');
                 process.exit(1);
             }
-            const res = await DaemonClient.send({ action: 'click', payload: { selector } });
+            const res = await DaemonClient.send({ action: 'click', payload: { selector, waitForMs } });
             if (res.success) {
                 console.log(`✓ Clicked element: ${selector}`);
+            }
+            else {
+                console.error(`✗ Error: ${res.error}`);
+                process.exit(1);
+            }
+            break;
+        }
+        case 'wait': {
+            const selector = args[1];
+            let timeoutMs = 30000;
+            for (let i = 2; i < args.length; i++) {
+                if ((args[i] === '--timeout' || args[i] === '-t') && args[i + 1]) {
+                    timeoutMs = parseInt(args[++i], 10);
+                }
+            }
+            if (!selector) {
+                console.error('Usage: btool wait <selector> [--timeout <ms>]');
+                process.exit(1);
+            }
+            const res = await DaemonClient.send({ action: 'wait-for', payload: { selector, timeout: timeoutMs } });
+            if (res.success) {
+                console.log(`✓ Element found: ${selector}`);
             }
             else {
                 console.error(`✗ Error: ${res.error}`);
@@ -362,7 +394,7 @@ btool - Cross-browser CLI & MCP Automation Tool
 Targeting Zen Browser, Firefox, and Brave with CLI Execution
 
 USAGE:
-  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>]
+  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>]
   btool navigate <url>
   btool snapshot
   btool elements
@@ -370,7 +402,8 @@ USAGE:
   btool cookies [get | save <path> | load <path>]
   btool logs [--clear]
   btool network [--clear]
-  btool click <selector|id>
+  btool click <selector|id> [--wait-for <ms>]
+  btool wait <selector|id> [--timeout <ms>]
   btool fill <selector|id> <value>
   btool eval <expression>
   btool exec <command>
@@ -380,10 +413,13 @@ USAGE:
 
 EXAMPLES:
   btool start --browser zen
+  btool start --browser zen --port 9223
   btool navigate https://example.com
   btool snapshot
   btool eval "document.title"
   btool exec "curl -s https://httpbin.org/ip"
+  btool click "button.submit" --wait-for 2000
+  btool wait "[data-btool-id=\"1\"]" --timeout 10000
   btool stop
 `);
 }

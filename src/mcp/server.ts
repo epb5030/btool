@@ -18,17 +18,18 @@ export async function runMCPServer(): Promise<void> {
     {
       browser: z.enum(['zen', 'firefox', 'brave']).default('zen').describe('Browser target to launch'),
       headless: z.boolean().default(true).describe('Whether to run headless'),
-      profile: z.string().optional().describe('Path to specific browser profile directory')
+      profile: z.string().optional().describe('Path to specific browser profile directory'),
+      port: z.number().optional().default(9222).describe('Remote debugging port')
     },
-    async ({ browser, headless, profile }) => {
+    async ({ browser, headless, profile, port }) => {
       try {
-        await engine.launch({ browser: browser as BrowserType, headless, profile });
+        await engine.launch({ browser: browser as BrowserType, headless, profile, port });
         return {
-          content: [{ type: 'text', text: `Successfully started ${browser} browser session.` }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: true, browser, port, message: `Started ${browser} browser session on port ${port}` }, null, 2) }]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Failed to start browser: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -45,11 +46,11 @@ export async function runMCPServer(): Promise<void> {
       try {
         await engine.navigate(url);
         return {
-          content: [{ type: 'text', text: `Navigated to ${url}` }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_navigate', success: true, url, message: `Navigated to ${url}` }, null, 2) }]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Navigation error: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_navigate', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -67,13 +68,13 @@ export async function runMCPServer(): Promise<void> {
           content: [
             {
               type: 'text',
-              text: `# ${snap.title}\nURL: ${snap.url}\n\n${snap.content}`
+              text: JSON.stringify({ action: 'browser_snapshot', success: true, title: snap.title, url: snap.url, content: snap.content }, null, 2)
             }
           ]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Snapshot error: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_snapshot', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -90,11 +91,11 @@ export async function runMCPServer(): Promise<void> {
       try {
         const res = await engine.captureScreenshot(path);
         return {
-          content: [{ type: 'text', text: `Screenshot captured and saved to: ${res.path}` }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_screenshot', success: true, path: res.path, base64: res.base64, message: `Screenshot captured and saved to: ${res.path}` }, null, 2) }]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Screenshot error: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_screenshot', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -108,13 +109,12 @@ export async function runMCPServer(): Promise<void> {
     async () => {
       try {
         const items = await engine.tagElements();
-        const text = items.map((i) => `[${i.id}] <${i.type}> "${i.text}"${i.href ? ` -> ${i.href}` : ''}`).join('\n');
         return {
-          content: [{ type: 'text', text: text || 'No interactive elements found.' }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_elements', success: true, elements: items }, null, 2) }]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Error tagging elements: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_elements', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -125,17 +125,18 @@ export async function runMCPServer(): Promise<void> {
     'browser_click',
     'Click an element matching numeric ID (e.g. "1") or CSS selector',
     {
-      target: z.string().describe('Numeric element ID from browser_elements or CSS selector')
+      target: z.string().describe('Numeric element ID from browser_elements or CSS selector'),
+      waitForMs: z.number().optional().default(0).describe('Optional milliseconds to wait after click')
     },
-    async ({ target }) => {
+    async ({ target, waitForMs }) => {
       try {
-        await engine.click(target);
+        await engine.click(target, waitForMs);
         return {
-          content: [{ type: 'text', text: `Clicked ${target}` }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_click', success: true, target, waitForMs, message: `Clicked ${target}` }, null, 2) }]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Click error: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_click', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -153,11 +154,11 @@ export async function runMCPServer(): Promise<void> {
       try {
         await engine.fill(target, value);
         return {
-          content: [{ type: 'text', text: `Filled ${target}` }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: true, target, value, message: `Filled ${target}` }, null, 2) }]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Fill error: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -177,13 +178,13 @@ export async function runMCPServer(): Promise<void> {
           content: [
             {
               type: 'text',
-              text: typeof result === 'object' ? JSON.stringify(result, null, 2) : String(result)
+              text: JSON.stringify({ action: 'browser_evaluate', success: true, result, message: 'Evaluation complete' }, null, 2)
             }
           ]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Eval error: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_evaluate', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -204,13 +205,13 @@ export async function runMCPServer(): Promise<void> {
           content: [
             {
               type: 'text',
-              text: `Exit Code: ${res.exitCode}\nSTDOUT:\n${res.stdout}\n${res.stderr ? `STDERR:\n${res.stderr}` : ''}`
+              text: JSON.stringify({ action: 'system_exec', success: true, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr }, null, 2)
             }
           ]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Execution failed: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'system_exec', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }
@@ -225,9 +226,8 @@ export async function runMCPServer(): Promise<void> {
     },
     async ({ clear }) => {
       const logs = engine.getLogs(clear);
-      const text = logs.map((l) => `[${l.level.toUpperCase()}] ${l.text}`).join('\n');
       return {
-        content: [{ type: 'text', text: text || 'No console logs.' }]
+        content: [{ type: 'text', text: JSON.stringify({ action: 'browser_get_logs', success: true, logs, count: logs.length }, null, 2) }]
       };
     }
   );
@@ -240,9 +240,8 @@ export async function runMCPServer(): Promise<void> {
     },
     async ({ clear }) => {
       const events = engine.getNetwork(clear);
-      const text = events.map((e) => `[${e.status || 'PENDING'}] ${e.method} ${e.url}`).join('\n');
       return {
-        content: [{ type: 'text', text: text || 'No network requests.' }]
+        content: [{ type: 'text', text: JSON.stringify({ action: 'browser_get_network', success: true, events, count: events.length }, null, 2) }]
       };
     }
   );
@@ -255,11 +254,33 @@ export async function runMCPServer(): Promise<void> {
       try {
         await engine.close();
         return {
-          content: [{ type: 'text', text: 'Browser session closed.' }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_stop', success: true, message: 'Browser session closed' }, null, 2) }]
         };
       } catch (err: any) {
         return {
-          content: [{ type: 'text', text: `Error stopping browser: ${err.message}` }],
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_stop', success: false, error: err.message }, null, 2) }],
+          isError: true
+        };
+      }
+    }
+  );
+
+  server.tool(
+    'browser_wait_for',
+    'Wait for an element matching a CSS selector to appear in the DOM',
+    {
+      selector: z.string().describe('CSS selector to wait for'),
+      timeoutMs: z.number().optional().default(30000).describe('Maximum time to wait in milliseconds')
+    },
+    async ({ selector, timeoutMs }) => {
+      try {
+        await engine.waitForSelector(selector, timeoutMs);
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_wait_for', success: true, selector, timeoutMs, message: `Element found: ${selector}` }, null, 2) }]
+        };
+      } catch (err: any) {
+        return {
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_wait_for', success: false, error: err.message }, null, 2) }],
           isError: true
         };
       }

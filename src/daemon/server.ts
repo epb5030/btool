@@ -8,7 +8,7 @@ import { ShellRunner } from '../engine/shell.js';
 export const SOCKET_PATH = path.join(os.homedir(), '.btool.sock');
 
 export interface DaemonRequest {
-  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status';
+  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for';
   payload?: any;
 }
 
@@ -124,6 +124,14 @@ export class DaemonServer {
         }
         case 'status': {
           return { success: true, data: { activeBrowser: this.engine.activeBrowser } };
+        }
+        case 'wait-for': {
+          const { selector, timeout = 30000 } = req.payload || {};
+          if (!selector) {
+            return { success: false, error: 'wait-for requires selector in payload' };
+          }
+          await this.engine.waitForSelector(selector, timeout);
+          return { success: true, data: { selector, waited: true } };
         }
         case 'stop': {
           await this.engine.close();

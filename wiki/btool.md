@@ -9,7 +9,7 @@
 - **Session persistence**: Daemon (`~/.btool.sock`) keeps browser sessions alive
 - **Sandboxed profiles**: Always clone profiles to avoid locking user's live profile
 - **CLI commands**: `start`, `navigate`, `snapshot`, `screenshot`, `elements`, `click`, `fill`, `exec`, `status`, `stop`
-- **MCP tools**: `browser_*`, `system_exec`, `system_exec`
+- **MCP tools**: `browser_*`, `system_exec`
 
 ## Design Decisions
 
@@ -23,9 +23,9 @@
 | File | Role |
 |---|---|
 | `src/index.ts` | Entry: routes to CLI or MCP mode |
-| `src/cli/index.ts` (350) | Arg parsing + commands; `start` spawns daemon detached (`process.execPath bin/btool.js __daemon__`) |
-| `src/daemon/server.ts` (155) / `client.ts` (43) | Persistent session daemon on Unix socket `~/.btool.sock`, newline-delimited JSON requests |
-| `src/engine/browser.ts` (470) | `BrowserEngine`: finds binary, launches, waits for port, connects BiDi or CDP, implements actions, cleans up ephemeral profile on stop |
+| `src/cli/index.ts` (350) | Arg parsing + commands; `start` spawns daemon detached |
+| `src/daemon/server.ts` (155) / `client.ts` (43) | Persistent session daemon on Unix socket `~/.btool.sock` |
+| `src/engine/browser.ts` (470) | `BrowserEngine`: finds binary, launches, waits for port, connects BiDi or CDP |
 | `src/engine/profile.ts` (139) | `ProfileManager`: resolves named profile from `profiles.ini` or creates ephemeral temp profile, then clones |
 | `src/engine/shell.ts` (29) | `ShellRunner.run()` = `child_process.exec`, 10 MB buffer |
 | `src/protocols/bidi/client.ts` (101) | Minimal WebDriver BiDi client |
@@ -49,7 +49,7 @@
 ## Build History
 
 - Outline → user narrowed targets to Zen/Brave/Firefox → Q&A on decisions.
-- Verified locally that Firefox/Zen expose **WebDriver BiDi** on `--remote-debugging-port` (headless; harmless `RenderCompositorSWGL` GFX warning). Brave was not found on PATH at build time.
+- Verified locally that Firefox/Zen expose **WebDriver BiDi** on `--remote-debugging-port` (headless). Brave was not found on PATH at build time.
 - Scaffolded, built, smoke-tested on Zen and Firefox (navigate/snapshot/eval/exec/stop). Fixed early bug where `snapshot` printed `undefined` for title/URL.
 - User ran manual Zen test, then asked to implement next features in order: **screenshots, element tagging + numeric click, profile attach, cookie save/load, console/network event streaming** — all implemented and verified.
 - Created public GitHub repo and pushed.
@@ -61,10 +61,10 @@
 
 - Clone only happens for named/path profiles; ephemeral and cloned dirs are deleted on `stop` only. A crashed daemon leaves `/tmp/btool-*` dirs and a stale `~/.btool.sock`.
 - Leaving the daemon running keeps a headless browser alive; always `btool stop`.
-- `--remote-allow-origins '*'` / `--remote-allow-hosts '*'` are permissive (port bound to 127.0.0.1, but any local process/page could connect).
+- `--remote-allow-origins '*'` / `--remote-allow-hosts '*'` are permissive.
 - `exec` / MCP `system_exec` run arbitrary shell commands with user's privileges — no allowlist.
 - Cloned profiles copy credentials (`logins.json`, `key4.db`) into `/tmp`.
-- Brave path is least tested (binary not installed during build); Brave profile resolution uses hard-coded base dir instead of `profiles.ini`.
+- Brave path is least tested (binary not installed during build); profile resolution uses hard-coded base dir instead of `profiles.ini`.
 - Default port 9222 → only one session at a time.
 - No test suite; verification was manual smoke tests. `dist/` is committed.
 - Not documented in `~/CLAUDE.md`'s project table; `~/src/btool` is the only remaining project in `~/src` after `~/ai` consolidation.
