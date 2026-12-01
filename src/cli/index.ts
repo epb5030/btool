@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import { DaemonClient } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
 
@@ -34,6 +36,9 @@ export async function handleCLI(args: string[]): Promise<void> {
           profile = args[++i];
         }
       }
+
+      // Sweep stale daemon directories and socket
+      await sweepTmpDir();
 
       if (!DaemonClient.isRunning()) {
         // Spawn background daemon process
@@ -314,6 +319,30 @@ export async function handleCLI(args: string[]): Promise<void> {
       console.error(`Unknown command: ${command}`);
       printHelp();
       process.exit(1);
+  }
+}
+
+async function sweepTmpDir(): Promise<void> {
+  const tmpDirs = ['/tmp', '/home/buchhalt/.hermes/cache/scratch'];
+  for (const dir of tmpDirs) {
+    try {
+      const entries = await fs.readdir(dir);
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry);
+        if (entry.startsWith('btool-')) {
+          const stats = await fs.stat(fullPath);
+          if (stats.isDirectory()) {
+            const ageMs = Date.now() - stats.mtimeMs;
+            if (ageMs > 86400000) {
+              await fs.rm(fullPath, { recursive: true });
+              console.log(`🧹 Removed stale daemon directory: ${fullPath}`);
+            }
+          }
+        }
+      }
+    } catch (err) {
+      // Ignore - directory might not exist or permission issues
+    }
   }
 }
 
