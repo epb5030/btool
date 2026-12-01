@@ -19,7 +19,9 @@ jobs:
         run: npm run build
 
       - name: Verify committed dist is current
-        run: git diff --exit-code -- dist/
+        run: |
+          git add --intent-to-add -- dist/
+          git diff --exit-code HEAD -- dist/
 
       - name: Smoke-test the CLI
         run: node dist/index.js --help
