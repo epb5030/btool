@@ -11,14 +11,14 @@ export class DaemonClient {
         }
         return new Promise((resolve, reject) => {
             const socket = net.createConnection(SOCKET_PATH);
-            let buffer = '';
-            socket.on('connect', () => {
-                socket.write(JSON.stringify(request) + '\n');
+            let buffer = "";
+            socket.on("connect", () => {
+                socket.write(JSON.stringify(request) + "\n");
             });
-            socket.on('data', (chunk) => {
+            socket.on("data", (chunk) => {
                 buffer += chunk.toString();
-                if (buffer.includes('\n')) {
-                    const line = buffer.split('\n')[0];
+                if (buffer.includes("\n")) {
+                    const line = buffer.split("\n")[0];
                     try {
                         const res = JSON.parse(line);
                         socket.end();
@@ -30,8 +30,20 @@ export class DaemonClient {
                     }
                 }
             });
-            socket.on('error', (err) => {
-                reject(err);
+            socket.on("error", (err) => {
+                socket.end();
+                const errAny = err;
+                if (errAny.code === "ECONNREFUSED" || errAny.code === "ECONNRESET") {
+                    // Daemon died, clean up stale socket
+                    try {
+                        fs.unlinkSync(SOCKET_PATH);
+                    }
+                    catch { }
+                    reject(new Error("Daemon died unexpectedly - removed stale socket, run btool start again"));
+                }
+                else {
+                    reject(err);
+                }
             });
         });
     }

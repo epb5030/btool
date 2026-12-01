@@ -1,6 +1,10 @@
 import { spawn } from 'node:child_process';
+import * as fs from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
 import { DaemonClient } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
+import { ProfileManager } from '../engine/profile.js';
 
 export async function handleCLI(args: string[]): Promise<void> {
   const command = args[0];
@@ -36,6 +40,9 @@ export async function handleCLI(args: string[]): Promise<void> {
       }
 
       if (!DaemonClient.isRunning()) {
+        // A live daemon may still be using an old profile.
+        await sweepTmpDir();
+
         // Spawn background daemon process
         const binPath = process.argv[1];
         const child = spawn(process.execPath, [binPath, '__daemon__'], {
@@ -314,6 +321,34 @@ export async function handleCLI(args: string[]): Promise<void> {
       console.error(`Unknown command: ${command}`);
       printHelp();
       process.exit(1);
+  }
+}
+
+async function sweepTmpDir(): Promise<void> {
+  const tmpDirs = new Set([tmpdir(), '/tmp', '/home/buchhalt/.hermes/cache/scratch'].map((dir) => path.resolve(dir)));
+  for (const dir of tmpDirs) {
+    let entries: string[];
+    try {
+      entries = await fs.readdir(dir);
+    } catch {
+      // Missing or inaccessible scan roots are nonfatal.
+      continue;
+    }
+
+    for (const entry of entries) {
+      if (!entry.startsWith('btool-')) continue;
+      const fullPath = path.join(dir, entry);
+      try {
+        const stats = await fs.stat(fullPath);
+        if (stats.isDirectory() && Date.now() - stats.mtimeMs > 86400000) {
+          if (await ProfileManager.hasLiveOwner(fullPath)) continue;
+          await fs.rm(fullPath, { recursive: true });
+          console.log(`🧹 Removed stale daemon directory: ${fullPath}`);
+        }
+      } catch {
+        // One entry may disappear or be inaccessible; keep scanning.
+      }
+    }
   }
 }
 
