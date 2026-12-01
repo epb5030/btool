@@ -119,7 +119,7 @@ export class ProfileManager {
       }
     }
 
-    return defaultProfilePath;
+    return null;
   }
 
   private static async prepareProfile(originalPath: string, browser: BrowserType): Promise<ResolvedProfile> {

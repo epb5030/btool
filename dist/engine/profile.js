@@ -108,7 +108,7 @@ export class ProfileManager {
                     return full;
             }
         }
-        return defaultProfilePath;
+        return null;
     }
     static async prepareProfile(originalPath, browser) {
         // ALWAYS clone cookies, storage, logins, and preferences into a dedicated temporary sandbox.
