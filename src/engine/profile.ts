@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { BrowserType } from './browser.js';
 
+const OWNER_FILE = '.btool-owner';
+
 export interface ResolvedProfile {
   path: string;
   isEphemeral: boolean;
@@ -13,7 +15,7 @@ export interface ResolvedProfile {
 export class ProfileManager {
   static async resolveProfile(browser: BrowserType, profileNameOrPath?: string): Promise<ResolvedProfile> {
     if (!profileNameOrPath) {
-      const ephemeralPath = await fs.mkdtemp(path.join(os.tmpdir(), `btool-${browser}-ephemeral-`));
+      const ephemeralPath = await this.createTempProfile(browser, 'ephemeral');
       return { path: ephemeralPath, isEphemeral: true, isClonedFromExisting: false };
     }
 
@@ -29,6 +31,32 @@ export class ProfileManager {
     }
 
     throw new Error(`Profile '${profileNameOrPath}' not found for browser '${browser}'.`);
+  }
+
+  private static async createTempProfile(browser: BrowserType, kind: 'ephemeral' | 'cloned'): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `btool-${browser}-${kind}-`));
+    await fs.writeFile(path.join(dir, OWNER_FILE), String(process.pid), { flag: 'wx', mode: 0o600 });
+    return dir;
+  }
+
+  static async hasLiveOwner(dir: string): Promise<boolean> {
+    let owner: string;
+    try {
+      owner = await fs.readFile(path.join(dir, OWNER_FILE), 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw err;
+    }
+
+    // An invalid marker or a process we cannot signal is not proof of abandonment.
+    const pid = Number(owner);
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return true;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+    }
   }
 
   private static async findProfileDirByName(browser: BrowserType, name: string): Promise<string | null> {
@@ -98,7 +126,7 @@ export class ProfileManager {
     // ALWAYS clone cookies, storage, logins, and preferences into a dedicated temporary sandbox.
     // This guarantees btool NEVER locks the user's live profile directory, allowing
     // you to open and use your desktop Firefox or Zen anytime without collision or lock contention.
-    const clonedPath = await fs.mkdtemp(path.join(os.tmpdir(), `btool-${browser}-cloned-`));
+    const clonedPath = await this.createTempProfile(browser, 'cloned');
     
     // Copy key database and cookie files
     const filesToCopy = [

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { DaemonClient } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
+import { ProfileManager } from '../engine/profile.js';
 export async function handleCLI(args) {
     const command = args[0];
     if (!command || command === '--help' || command === '-h') {
@@ -343,6 +344,8 @@ async function sweepTmpDir() {
             try {
                 const stats = await fs.stat(fullPath);
                 if (stats.isDirectory() && Date.now() - stats.mtimeMs > 86400000) {
+                    if (await ProfileManager.hasLiveOwner(fullPath))
+                        continue;
                     await fs.rm(fullPath, { recursive: true });
                     console.log(`🧹 Removed stale daemon directory: ${fullPath}`);
                 }

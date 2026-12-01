@@ -16,7 +16,9 @@ jobs:
         run: npm ci
 
       - name: Typecheck and build
-        run: npm run build
+        run: |
+          rm -rf -- dist/
+          npm run build
 
       - name: Verify committed dist is current
         run: |
