@@ -1,0 +1,25 @@
+name: Build validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-verify-dist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and build
+        run: npm run build
+
+      - name: Verify committed dist is current
+        run: git diff --exit-code -- dist/
+
+      - name: Smoke-test the CLI
+        run: node dist/index.js --help
