@@ -196,16 +196,17 @@ export async function runMCPServer(): Promise<void> {
     'Execute a CLI / shell command',
     {
       command: z.string().describe('Shell command to execute'),
-      cwd: z.string().optional().describe('Working directory for the command')
+      cwd: z.string().optional().describe('Working directory for the command (defaults to the MCP server\'s working directory)'),
+      timeoutMs: z.number().optional().describe('Kill the command after this many milliseconds (exit code 124)')
     },
-    async ({ command, cwd }) => {
+    async ({ command, cwd, timeoutMs }) => {
       try {
-        const res = await ShellRunner.run(command, cwd);
+        const res = await ShellRunner.run(command, { cwd, timeoutMs });
         return {
           content: [
             {
               type: 'text',
-              text: JSON.stringify({ action: 'system_exec', success: true, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr }, null, 2)
+              text: JSON.stringify({ action: 'system_exec', success: true, exitCode: res.exitCode, timedOut: res.timedOut ?? false, truncated: res.truncated ?? false, stdout: res.stdout, stderr: res.stderr }, null, 2)
             }
           ]
         };

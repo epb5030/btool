@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { DaemonClient } from '../daemon/client.js';
+import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
 import { ProfileManager } from '../engine/profile.js';
 export async function handleCLI(args) {
@@ -232,14 +232,15 @@ export async function handleCLI(args) {
             let waitForMs = 0;
             for (let i = 2; i < args.length; i++) {
                 if ((args[i] === '--wait-for' || args[i] === '-w') && args[i + 1]) {
-                    waitForMs = parseInt(args[++i], 10);
+                    waitForMs = parseMs(args[++i], '--wait-for');
                 }
             }
             if (!selector) {
                 console.error('Usage: btool click <selector> [--wait-for <ms>]');
                 process.exit(1);
             }
-            const res = await DaemonClient.send({ action: 'click', payload: { selector, waitForMs } });
+            // The daemon answers only after the post-click wait, so give the request that long on top.
+            const res = await DaemonClient.send({ action: 'click', payload: { selector, waitForMs } }, DEFAULT_DAEMON_TIMEOUT_MS + waitForMs);
             if (res.success) {
                 console.log(`✓ Clicked element: ${selector}`);
             }
@@ -305,12 +306,32 @@ export async function handleCLI(args) {
             break;
         }
         case 'exec': {
-            const commandStr = args.slice(1).join(' ');
+            // Options are only recognised before the command, so the command's own flags pass through.
+            // Use `--` to end options explicitly.
+            let timeoutMs;
+            let cwd = process.cwd(); // run where the user is, not where the daemon was started
+            let i = 1;
+            for (; i < args.length; i++) {
+                if ((args[i] === '--timeout' || args[i] === '-t') && args[i + 1]) {
+                    timeoutMs = parseMs(args[++i], '--timeout');
+                }
+                else if (args[i] === '--cwd' && args[i + 1]) {
+                    cwd = path.resolve(args[++i]);
+                }
+                else if (args[i] === '--') {
+                    i++;
+                    break;
+                }
+                else {
+                    break;
+                }
+            }
+            const commandStr = args.slice(i).join(' ');
             if (!commandStr) {
-                console.error('Usage: btool exec <command>');
+                console.error('Usage: btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>');
                 process.exit(1);
             }
-            const res = await DaemonClient.send({ action: 'exec', payload: { command: commandStr } }, 0);
+            const res = await DaemonClient.send({ action: 'exec', payload: { command: commandStr, cwd, timeoutMs } }, timeoutMs ? timeoutMs + DEFAULT_DAEMON_TIMEOUT_MS : 0);
             if (res.success) {
                 if (res.data.stdout)
                     console.log(res.data.stdout);
@@ -357,6 +378,14 @@ export async function handleCLI(args) {
             printHelp();
             process.exit(1);
     }
+}
+function parseMs(value, flag) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || !/^\d+$/.test(value)) {
+        console.error(`✗ Error: ${flag} expects a whole number of milliseconds, got '${value}'`);
+        process.exit(1);
+    }
+    return n;
 }
 async function sweepTmpDir() {
     const tmpDirs = new Set([tmpdir(), '/tmp', '/home/buchhalt/.hermes/cache/scratch'].map((dir) => path.resolve(dir)));
@@ -406,7 +435,7 @@ USAGE:
   btool wait <selector|id> [--timeout <ms>]
   btool fill <selector|id> <value>
   btool eval <expression>
-  btool exec <command>
+  btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>
   btool status
   btool stop
   btool --mcp
@@ -418,6 +447,7 @@ EXAMPLES:
   btool snapshot
   btool eval "document.title"
   btool exec "curl -s https://httpbin.org/ip"
+  btool exec --timeout 5000 -- make test
   btool click "button.submit" --wait-for 2000
   btool wait "[data-btool-id=\"1\"]" --timeout 10000
   btool stop

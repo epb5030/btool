@@ -1,0 +1,99 @@
+import { test, describe } from 'node:test';
+import assert from 'node:assert';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import { execSync } from 'node:child_process';
+import { ShellRunner } from '../../dist/engine/shell.js';
+import { DaemonServer } from '../../dist/daemon/server.js';
+
+describe('ShellRunner', () => {
+  test('runs in the given cwd', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'btool-test-cwd-'));
+    try {
+      const res = await ShellRunner.run('pwd', { cwd: dir });
+      assert.strictEqual(await fs.realpath(res.stdout), await fs.realpath(dir));
+      assert.strictEqual(res.exitCode, 0);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('still accepts a cwd string (old signature)', async () => {
+    const res = await ShellRunner.run('pwd', '/');
+    assert.strictEqual(res.stdout, '/');
+  });
+
+  test('passes through exit codes and stderr', async () => {
+    const res = await ShellRunner.run('echo out; echo err >&2; exit 7');
+    assert.deepStrictEqual([res.stdout, res.stderr, res.exitCode], ['out', 'err', 7]);
+  });
+
+  test('rejects a missing working directory', async () => {
+    await assert.rejects(ShellRunner.run('pwd', { cwd: '/definitely/not/here' }), /Working directory does not exist/);
+  });
+
+  test('timeout kills the whole pipeline and reports 124', async () => {
+    // A unique duration lets us find this exact `sleep` in the process list afterwards.
+    const duration = `30.${Math.floor(Math.random() * 1e6)}`;
+    const start = Date.now();
+    const res = await ShellRunner.run(`sleep ${duration} | cat`, { timeoutMs: 300 });
+    assert.ok(Date.now() - start < 5000, 'should return soon after the timeout');
+    assert.strictEqual(res.exitCode, 124);
+    assert.strictEqual(res.timedOut, true);
+    assert.match(res.stderr, /timed out after 300ms/);
+    // No part of the pipeline should survive.
+    await new Promise((r) => setTimeout(r, 100));
+    const procs = execSync('ps -eo args').toString().split('\n');
+    assert.deepStrictEqual(procs.filter((l) => l.startsWith(`sleep ${duration}`)), []);
+  });
+
+  test('a command killed by a signal gets 128 + signal number', async () => {
+    const res = await ShellRunner.run('kill -TERM $$');
+    assert.strictEqual(res.exitCode, 128 + os.constants.signals.SIGTERM);
+    assert.strictEqual(res.signal, 'SIGTERM');
+  });
+
+  test('output past maxBuffer is truncated, not an error', async () => {
+    const res = await ShellRunner.run('head -c 5000 /dev/zero | tr "\\\\0" a', { maxBuffer: 100 });
+    assert.strictEqual(res.exitCode, 0);
+    assert.strictEqual(res.stdout.length, 100);
+    assert.strictEqual(res.truncated, true);
+  });
+});
+
+describe('daemon request handling', () => {
+  function serverWithEngine(engine: Record<string, any>) {
+    const server = new DaemonServer();
+    (server as any).engine = engine;
+    return (req: any) => (server as any).handleRequest(req);
+  }
+
+  test('click passes waitForMs through to the engine', async () => {
+    const calls: any[] = [];
+    const handle = serverWithEngine({ click: async (...a: any[]) => { calls.push(a); } });
+    const res = await handle({ action: 'click', payload: { selector: '#b', waitForMs: 1500 } });
+    assert.strictEqual(res.success, true);
+    assert.deepStrictEqual(calls, [['#b', 1500]]);
+  });
+
+  test('click without waitForMs waits 0', async () => {
+    const calls: any[] = [];
+    const handle = serverWithEngine({ click: async (...a: any[]) => { calls.push(a); } });
+    await handle({ action: 'click', payload: { selector: '#b' } });
+    assert.deepStrictEqual(calls, [['#b', 0]]);
+  });
+
+  test('exec runs in the cwd from the request, not the daemon\'s', async () => {
+    const handle = serverWithEngine({});
+    const res = await handle({ action: 'exec', payload: { command: 'pwd', cwd: '/' } });
+    assert.strictEqual(res.success, true);
+    assert.strictEqual(res.data.stdout, '/');
+  });
+
+  test('exec honours timeoutMs', async () => {
+    const handle = serverWithEngine({});
+    const res = await handle({ action: 'exec', payload: { command: 'sleep 10', timeoutMs: 200 } });
+    assert.strictEqual(res.data.exitCode, 124);
+  });
+});

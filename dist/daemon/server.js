@@ -87,8 +87,9 @@ export class DaemonServer {
                     return { success: true, data: result };
                 }
                 case 'click': {
-                    await this.engine.click(req.payload.selector);
-                    return { success: true, data: { clicked: req.payload.selector } };
+                    const waitForMs = Number(req.payload.waitForMs) || 0;
+                    await this.engine.click(req.payload.selector, waitForMs);
+                    return { success: true, data: { clicked: req.payload.selector, waitForMs } };
                 }
                 case 'fill': {
                     await this.engine.fill(req.payload.selector, req.payload.value);
@@ -127,7 +128,8 @@ export class DaemonServer {
                     return { success: true, data: events };
                 }
                 case 'exec': {
-                    const res = await ShellRunner.run(req.payload.command, req.payload.cwd);
+                    const { command, cwd, timeoutMs } = req.payload || {};
+                    const res = await ShellRunner.run(command, { cwd, timeoutMs });
                     return { success: true, data: res };
                 }
                 case 'status': {
