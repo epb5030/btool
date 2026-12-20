@@ -8,17 +8,28 @@ export interface BiDiMessage {
   message?: string;
 }
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+
+interface PendingRequest {
+  method: string;
+  resolve: (res: any) => void;
+  reject: (err: any) => void;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export class BiDiClient {
   private ws: WebSocket | null = null;
   private messageId = 1;
-  private pendingRequests = new Map<number, { resolve: (res: any) => void; reject: (err: any) => void }>();
+  private pendingRequests = new Map<number, PendingRequest>();
   private eventHandlers = new Map<string, ((params: any) => void)[]>();
 
-  constructor(private url: string) {}
+  constructor(private url: string, private defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {}
 
   async connect(timeoutMs = 10000): Promise<void> {
     return new Promise((resolve, reject) => {
+      let settled = false;
       const timer = setTimeout(() => {
+        settled = true;
         reject(new Error(`Timeout connecting to WebDriver BiDi at ${this.url}`));
       }, timeoutMs);
 
@@ -27,61 +38,81 @@ export class BiDiClient {
 
         this.ws.onopen = () => {
           clearTimeout(timer);
-          resolve();
+          if (!settled) {
+            settled = true;
+            resolve();
+          }
         };
 
-        this.ws.onerror = (err) => {
+        this.ws.onerror = () => {
           clearTimeout(timer);
-          reject(err);
+          if (!settled) {
+            settled = true;
+            reject(new Error(`Failed to connect to WebDriver BiDi at ${this.url}`));
+          }
         };
 
         this.ws.onmessage = (event) => {
+          let data: BiDiMessage;
           try {
-            const data: BiDiMessage = JSON.parse(event.data.toString());
-            if (data.id !== undefined && this.pendingRequests.has(data.id)) {
-              const { resolve, reject } = this.pendingRequests.get(data.id)!;
-              this.pendingRequests.delete(data.id);
-              if (data.error) {
-                reject(new Error(`BiDi Error (${data.error}): ${data.message || ''}`));
-              } else {
-                resolve(data.result);
-              }
-            } else if (data.method) {
-              const listeners = this.eventHandlers.get(data.method);
-              if (listeners) {
-                for (const fn of listeners) {
+            data = JSON.parse(event.data.toString());
+          } catch (e) {
+            console.error('Failed to parse BiDi message:', e);
+            return;
+          }
+          if (data.id !== undefined) {
+            const pending = this.pendingRequests.get(data.id);
+            if (!pending) return;
+            this.pendingRequests.delete(data.id);
+            if (pending.timer) clearTimeout(pending.timer);
+            if (data.type === 'error' || data.error) {
+              pending.reject(new Error(`BiDi Error (${data.error}) in ${pending.method}: ${data.message || ''}`));
+            } else {
+              pending.resolve(data.result);
+            }
+          } else if (data.method) {
+            const listeners = this.eventHandlers.get(data.method);
+            if (listeners) {
+              for (const fn of [...listeners]) {
+                try {
                   fn(data.params);
+                } catch (e) {
+                  console.error(`BiDi event handler for ${data.method} failed:`, e);
                 }
               }
             }
-          } catch (e) {
-            console.error('Failed to parse BiDi message:', e);
           }
         };
 
         this.ws.onclose = () => {
-          for (const [, req] of this.pendingRequests) {
-            req.reject(new Error('WebSocket closed'));
-          }
-          this.pendingRequests.clear();
+          this.rejectAll(new Error('BiDi WebSocket closed'));
+          this.ws = null;
         };
       } catch (err) {
         clearTimeout(timer);
+        settled = true;
         reject(err);
       }
     });
   }
 
-  async send(method: string, params: Record<string, any> = {}): Promise<any> {
+  async send(method: string, params: Record<string, any> = {}, options: { timeoutMs?: number } = {}): Promise<any> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('BiDi WebSocket is not open');
     }
 
     const id = this.messageId++;
     const payload = { id, method, params };
+    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
 
     return new Promise((resolve, reject) => {
-      this.pendingRequests.set(id, { resolve, reject });
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            this.pendingRequests.delete(id);
+            reject(new Error(`BiDi request ${method} timed out after ${timeoutMs}ms`));
+          }, timeoutMs)
+        : null;
+      this.pendingRequests.set(id, { method, resolve, reject, timer });
       this.ws!.send(JSON.stringify(payload));
     });
   }
@@ -92,10 +123,19 @@ export class BiDiClient {
     this.eventHandlers.set(event, handlers);
   }
 
+  private rejectAll(err: Error): void {
+    for (const [, req] of this.pendingRequests) {
+      if (req.timer) clearTimeout(req.timer);
+      req.reject(err);
+    }
+    this.pendingRequests.clear();
+  }
+
   close(): void {
     if (this.ws) {
       this.ws.close();
       this.ws = null;
     }
+    this.rejectAll(new Error('BiDi client closed'));
   }
 }

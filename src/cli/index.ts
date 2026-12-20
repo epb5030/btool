@@ -259,7 +259,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool wait <selector> [--timeout <ms>]');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'wait-for', payload: { selector, timeout: timeoutMs } });
+      const res = await DaemonClient.send({ action: 'wait-for', payload: { selector, timeout: timeoutMs } }, timeoutMs + 30000);
       if (res.success) {
         console.log(`✓ Element found: ${selector}`);
       } else {
@@ -308,7 +308,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool exec <command>');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'exec', payload: { command: commandStr } });
+      const res = await DaemonClient.send({ action: 'exec', payload: { command: commandStr } }, 0);
       if (res.success) {
         if (res.data.stdout) console.log(res.data.stdout);
         if (res.data.stderr) console.error(res.data.stderr);

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { BiDiClient } from '../protocols/bidi/client.js';
@@ -33,6 +34,46 @@ function deserializeBiDiValue(remoteValue) {
     }
     return remoteValue;
 }
+/** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
+export function describeBiDiException(details) {
+    const exc = details?.exception;
+    if (exc && exc.type === 'error' && details?.text)
+        return details.text;
+    if (details?.text)
+        return details.text;
+    const value = deserializeBiDiValue(exc);
+    return typeof value === 'string' ? value : JSON.stringify(value ?? details ?? 'Unknown error');
+}
+export function describeCDPException(details) {
+    const exc = details?.exception;
+    if (exc?.description)
+        return exc.description.split('\n')[0];
+    if (exc && 'value' in exc)
+        return typeof exc.value === 'string' ? exc.value : JSON.stringify(exc.value);
+    return details?.text || 'Unknown error';
+}
+function isExecutable(file) {
+    try {
+        if (!statSync(file).isFile())
+            return false;
+        accessSync(file, fsConstants.X_OK);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** Resolve a bare command name against PATH, like `which`. */
+function resolveOnPath(name) {
+    for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+        if (!dir)
+            continue;
+        const full = path.join(dir, name);
+        if (isExecutable(full))
+            return full;
+    }
+    return null;
+}
 export class BrowserEngine {
     process = null;
     bidi = null;
@@ -43,33 +84,37 @@ export class BrowserEngine {
     activeBrowser = null;
     consoleLogs = [];
     networkEvents = [];
-    findBinary(type) {
-        const candidates = {
-            zen: ['/usr/bin/zen-browser', '/usr/bin/zen', 'zen-browser', 'zen', '/opt/zen-browser/zen'],
-            firefox: ['/usr/bin/firefox', 'firefox'],
-            brave: ['/usr/bin/brave-browser', '/usr/bin/brave', 'brave-browser', 'brave', '/opt/brave.com/brave/brave-browser']
-        };
-        for (const bin of candidates[type]) {
-            try {
-                // Quick check
-                if (bin.startsWith('/')) {
-                    if (require('node:fs').existsSync(bin))
-                        return bin;
-                }
-                else {
-                    return bin; // Rely on PATH resolution
-                }
-            }
-            catch {
-                // Continue
-            }
+    static BINARY_CANDIDATES = {
+        zen: ['/usr/bin/zen-browser', '/usr/bin/zen', 'zen-browser', 'zen', '/opt/zen-browser/zen', '/opt/zen/zen'],
+        firefox: ['/usr/bin/firefox', 'firefox'],
+        brave: ['/usr/bin/brave-browser', '/usr/bin/brave', 'brave-browser', 'brave', '/opt/brave.com/brave/brave-browser']
+    };
+    static findBinary(type) {
+        const candidates = BrowserEngine.BINARY_CANDIDATES[type];
+        if (!candidates) {
+            throw new Error(`Unknown browser '${type}'. Use one of: ${Object.keys(BrowserEngine.BINARY_CANDIDATES).join(', ')}`);
         }
-        return candidates[type][0];
+        for (const bin of candidates) {
+            const resolved = path.isAbsolute(bin) ? (isExecutable(bin) ? bin : null) : resolveOnPath(bin);
+            if (resolved)
+                return resolved;
+        }
+        throw new Error(`Could not find a ${type} executable. Looked for: ${candidates.join(', ')}`);
     }
     async launch(options) {
+        try {
+            await this.doLaunch(options);
+        }
+        catch (err) {
+            // Never leave a half-started browser or its temp profile behind.
+            await this.close();
+            throw err;
+        }
+    }
+    async doLaunch(options) {
         const { browser, headless = false, profile, port = 9222 } = options;
+        const binary = BrowserEngine.findBinary(browser);
         this.activeBrowser = browser;
-        const binary = this.findBinary(browser);
         this.resolvedProfile = await ProfileManager.resolveProfile(browser, profile);
         const profileDir = this.resolvedProfile.path;
         const args = [];
@@ -89,13 +134,38 @@ export class BrowserEngine {
             args.push(`--remote-debugging-port=${port}`);
             args.push('--no-first-run', '--no-default-browser-check');
         }
-        this.process = spawn(binary, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
+        const child = spawn(binary, args, {
+            stdio: ['ignore', 'ignore', 'pipe'],
             detached: true
         });
-        this.process.stderr?.on('data', (d) => {
-            // debug logs if needed
+        this.process = child;
+        // Keep the tail of stderr so launch failures can say why.
+        let stderrTail = '';
+        child.stderr?.on('data', (d) => {
+            stderrTail = (stderrTail + d.toString()).slice(-4096);
         });
+        // Reject as soon as the browser fails to spawn or exits during startup,
+        // instead of waiting out the port timeout (or crashing on an unhandled 'error').
+        const startupWatch = {};
+        const startupFailure = new Promise((_, reject) => {
+            const describe = (what) => {
+                const tail = stderrTail.trim().split('\n').slice(-10).join('\n');
+                return new Error(`${browser} ${what}${tail ? `. Browser output:\n${tail}` : ''}`);
+            };
+            child.once('error', (err) => reject(describe(`failed to start (${binary}): ${err.message}`)));
+            const exitHandler = (code, signal) => reject(describe(`exited during startup (${signal ? `signal ${signal}` : `exit code ${code}`})`));
+            child.once('exit', exitHandler);
+            startupWatch.stop = () => child.off('exit', exitHandler);
+        });
+        startupFailure.catch(() => { }); // handled via Promise.race below
+        try {
+            await Promise.race([this.connectProtocol(browser, port), startupFailure]);
+        }
+        finally {
+            startupWatch.stop?.();
+        }
+    }
+    async connectProtocol(browser, port) {
         await this.waitForPort(port, 15000);
         if (browser === 'firefox' || browser === 'zen') {
             const bidiUrl = `ws://127.0.0.1:${port}/session`;
@@ -141,6 +211,8 @@ export class BrowserEngine {
             const wsUrl = await CDPClient.discoverWebSocketUrl(port);
             this.cdp = new CDPClient(wsUrl);
             await this.cdp.connect();
+            // The /json/version endpoint is browser-level; Page/Runtime/DOM only exist on a page session.
+            await this.cdp.attachToPage();
             await this.cdp.send('Page.enable');
             await this.cdp.send('Runtime.enable');
             await this.cdp.send('DOM.enable');
@@ -169,7 +241,11 @@ export class BrowserEngine {
     }
     async waitForPort(port, timeoutMs) {
         const start = Date.now();
+        const child = this.process;
         while (Date.now() - start < timeoutMs) {
+            // Stop polling once the launch was aborted (browser exited or close() was called).
+            if (!this.process || this.process !== child)
+                throw new Error('Browser launch aborted');
             try {
                 const net = await import('node:net');
                 const socket = new net.Socket();
@@ -191,8 +267,20 @@ export class BrowserEngine {
         }
         throw new Error(`Timed out waiting for browser remote debugging port ${port}`);
     }
+    /**
+     * Add a scheme only when the URL has none, so about:, data:, file: and chrome: URLs
+     * pass through. "host:port" is not a scheme; localhost defaults to http.
+     */
+    static normalizeUrl(url) {
+        const trimmed = url.trim();
+        if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(trimmed))
+            return trimmed;
+        if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(trimmed))
+            return `http://${trimmed}`;
+        return `https://${trimmed}`;
+    }
     async navigate(url) {
-        const formattedUrl = url.startsWith('http://') || url.startsWith('https://') ? url : `https://${url}`;
+        const formattedUrl = BrowserEngine.normalizeUrl(url);
         if (this.bidi && this.currentContextId) {
             await this.bidi.send('browsingContext.navigate', {
                 context: this.currentContextId,
@@ -201,19 +289,43 @@ export class BrowserEngine {
             });
         }
         else if (this.cdp) {
-            await this.cdp.send('Page.navigate', { url: formattedUrl });
+            // Page.navigate returns once navigation starts; wait for the load event like BiDi's wait: 'complete'.
+            const load = this.cdp.waitForEvent('Page.loadEventFired');
+            load.promise.catch(() => { });
+            let res;
+            try {
+                res = await this.cdp.send('Page.navigate', { url: formattedUrl });
+            }
+            catch (err) {
+                load.cancel();
+                throw err;
+            }
+            if (res?.errorText) {
+                load.cancel();
+                throw new Error(`Navigation to ${formattedUrl} failed: ${res.errorText}`);
+            }
+            if (!res?.loaderId) {
+                // Same-document navigation (e.g. #hash change): no new load event will fire.
+                load.cancel();
+                return;
+            }
+            await load.promise;
         }
         else {
             throw new Error('No active browser connection');
         }
     }
-    async evaluate(expression) {
+    async evaluate(expression, options = {}) {
         if (this.bidi && this.currentContextId) {
             const result = await this.bidi.send('script.evaluate', {
                 expression,
                 target: { context: this.currentContextId },
                 awaitPromise: true
-            });
+            }, { timeoutMs: options.timeoutMs });
+            // A thrown exception is a *successful* BiDi response with type 'exception'.
+            if (result?.type === 'exception') {
+                throw new Error(`Page script error: ${describeBiDiException(result.exceptionDetails)}`);
+            }
             return deserializeBiDiValue(result?.result);
         }
         else if (this.cdp) {
@@ -221,7 +333,11 @@ export class BrowserEngine {
                 expression,
                 returnByValue: true,
                 awaitPromise: true
-            });
+            }, { timeoutMs: options.timeoutMs });
+            // CDP likewise reports page exceptions in exceptionDetails, not as a protocol error.
+            if (result?.exceptionDetails) {
+                throw new Error(`Page script error: ${describeCDPException(result.exceptionDetails)}`);
+            }
             return result?.result?.value;
         }
         else {
@@ -269,7 +385,8 @@ export class BrowserEngine {
         });
       })()
     `;
-        const result = await this.evaluate(script);
+        // Allow the in-page timeout to fire before the protocol request times out.
+        const result = await this.evaluate(script, { timeoutMs: timeoutMs + 10000 });
         if (!result || !result.found) {
             throw new Error(`Timeout waiting for selector: ${selector}`);
         }
@@ -453,6 +570,39 @@ export class BrowserEngine {
             this.networkEvents = [];
         return copy;
     }
+    /**
+     * SIGTERM the browser's process group and wait for it to exit (SIGKILL after a grace
+     * period), so the temp profile isn't deleted while the browser is still writing to it.
+     */
+    static async terminate(child, graceMs = 5000) {
+        if (child.exitCode !== null || child.signalCode !== null || !child.pid)
+            return;
+        const exited = new Promise((resolve) => child.once('exit', () => resolve()));
+        const signal = (sig) => {
+            try {
+                process.kill(-child.pid, sig);
+            }
+            catch {
+                try {
+                    child.kill(sig);
+                }
+                catch {
+                    // already gone
+                }
+            }
+        };
+        signal('SIGTERM');
+        let timer;
+        const timedOut = await Promise.race([
+            exited.then(() => false),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(true), graceMs); })
+        ]);
+        clearTimeout(timer);
+        if (timedOut) {
+            signal('SIGKILL');
+            await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+        }
+    }
     async close() {
         if (this.bidi) {
             this.bidi.close();
@@ -462,24 +612,20 @@ export class BrowserEngine {
             this.cdp.close();
             this.cdp = null;
         }
-        if (this.process && this.process.pid) {
-            try {
-                process.kill(-this.process.pid, 'SIGTERM');
-            }
-            catch {
-                this.process.kill('SIGTERM');
-            }
+        if (this.process) {
+            await BrowserEngine.terminate(this.process);
             this.process = null;
         }
         if (this.resolvedProfile?.isEphemeral) {
             try {
-                await fs.rm(this.resolvedProfile.path, { recursive: true, force: true });
+                await fs.rm(this.resolvedProfile.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
             }
             catch {
                 // ignore cleanup error
             }
             this.resolvedProfile = null;
         }
+        this.currentContextId = null;
         this.activeBrowser = null;
     }
 }

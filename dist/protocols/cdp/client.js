@@ -1,11 +1,23 @@
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+/**
+ * Chrome DevTools Protocol client.
+ *
+ * Connects to the browser-level endpoint (from /json/version) and drives one page
+ * through a flattened target session: `attachToPage` sets `sessionId`, after which
+ * every `send` is routed to that page. Browser-level commands (Target.*) are sent
+ * with `{ browserLevel: true }`.
+ */
 export class CDPClient {
     wsUrl;
+    defaultTimeoutMs;
     ws = null;
     messageId = 1;
     pendingRequests = new Map();
     eventHandlers = new Map();
-    constructor(wsUrl) {
+    sessionId = null;
+    constructor(wsUrl, defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
         this.wsUrl = wsUrl;
+        this.defaultTimeoutMs = defaultTimeoutMs;
     }
     static async discoverWebSocketUrl(port) {
         const res = await fetch(`http://127.0.0.1:${port}/json/version`);
@@ -20,66 +32,114 @@ export class CDPClient {
     }
     async connect(timeoutMs = 10000) {
         return new Promise((resolve, reject) => {
+            let settled = false;
             const timer = setTimeout(() => {
+                settled = true;
                 reject(new Error(`Timeout connecting to CDP at ${this.wsUrl}`));
             }, timeoutMs);
             try {
                 this.ws = new WebSocket(this.wsUrl);
                 this.ws.onopen = () => {
                     clearTimeout(timer);
-                    resolve();
+                    if (!settled) {
+                        settled = true;
+                        resolve();
+                    }
                 };
-                this.ws.onerror = (err) => {
+                this.ws.onerror = () => {
                     clearTimeout(timer);
-                    reject(err);
+                    if (!settled) {
+                        settled = true;
+                        reject(new Error(`Failed to connect to CDP at ${this.wsUrl}`));
+                    }
                 };
                 this.ws.onmessage = (event) => {
+                    let data;
                     try {
-                        const data = JSON.parse(event.data.toString());
-                        if (data.id !== undefined && this.pendingRequests.has(data.id)) {
-                            const { resolve, reject } = this.pendingRequests.get(data.id);
-                            this.pendingRequests.delete(data.id);
-                            if (data.error) {
-                                reject(new Error(`CDP Error (${data.error.code}): ${data.error.message}`));
-                            }
-                            else {
-                                resolve(data.result);
-                            }
+                        data = JSON.parse(event.data.toString());
+                    }
+                    catch (e) {
+                        console.error('Failed to parse CDP message:', e);
+                        return;
+                    }
+                    if (data.id !== undefined) {
+                        const pending = this.pendingRequests.get(data.id);
+                        if (!pending)
+                            return;
+                        this.pendingRequests.delete(data.id);
+                        if (pending.timer)
+                            clearTimeout(pending.timer);
+                        if (data.error) {
+                            pending.reject(new Error(`CDP Error (${data.error.code}) in ${pending.method}: ${data.error.message}`));
                         }
-                        else if (data.method) {
-                            const listeners = this.eventHandlers.get(data.method);
-                            if (listeners) {
-                                for (const fn of listeners) {
+                        else {
+                            pending.resolve(data.result);
+                        }
+                    }
+                    else if (data.method) {
+                        // Only deliver events for the attached page (or browser-level events).
+                        if (data.sessionId && this.sessionId && data.sessionId !== this.sessionId)
+                            return;
+                        const listeners = this.eventHandlers.get(data.method);
+                        if (listeners) {
+                            for (const fn of [...listeners]) {
+                                try {
                                     fn(data.params);
+                                }
+                                catch (e) {
+                                    console.error(`CDP event handler for ${data.method} failed:`, e);
                                 }
                             }
                         }
                     }
-                    catch (e) {
-                        console.error('Failed to parse CDP message:', e);
-                    }
                 };
                 this.ws.onclose = () => {
-                    for (const [, req] of this.pendingRequests) {
-                        req.reject(new Error('WebSocket closed'));
-                    }
-                    this.pendingRequests.clear();
+                    this.rejectAll(new Error('CDP WebSocket closed'));
+                    this.ws = null;
                 };
             }
             catch (err) {
                 clearTimeout(timer);
+                settled = true;
                 reject(err);
             }
         });
     }
-    async send(method, params = {}) {
+    /**
+     * Attach to an existing page target (creating one if none exists) using a
+     * flattened session, so Page/Runtime/DOM/Network commands work.
+     */
+    async attachToPage() {
+        const { targetInfos = [] } = await this.send('Target.getTargets', {}, { browserLevel: true });
+        let target = targetInfos.find((t) => t.type === 'page');
+        let targetId = target?.targetId;
+        if (!targetId) {
+            const created = await this.send('Target.createTarget', { url: 'about:blank' }, { browserLevel: true });
+            targetId = created.targetId;
+        }
+        const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true }, { browserLevel: true });
+        if (!sessionId)
+            throw new Error(`Failed to attach to CDP page target ${targetId}`);
+        this.sessionId = sessionId;
+        return sessionId;
+    }
+    async send(method, params = {}, options = {}) {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
             throw new Error('CDP WebSocket is not open');
         }
         const id = this.messageId++;
         const payload = { id, method, params };
+        if (this.sessionId && !options.browserLevel)
+            payload.sessionId = this.sessionId;
+        const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
         return new Promise((resolve, reject) => {
-            this.pendingRequests.set(id, { resolve, reject });
+            const timer = timeoutMs > 0
+                ? setTimeout(() => {
+                    this.pendingRequests.delete(id);
+                    reject(new Error(`CDP request ${method} timed out after ${timeoutMs}ms`));
+                }, timeoutMs)
+                : null;
+            this.pendingRequests.set(id, { method, resolve, reject, timer });
             this.ws.send(JSON.stringify(payload));
         });
     }
@@ -88,10 +148,51 @@ export class CDPClient {
         handlers.push(callback);
         this.eventHandlers.set(event, handlers);
     }
+    off(event, callback) {
+        const handlers = this.eventHandlers.get(event);
+        if (!handlers)
+            return;
+        const idx = handlers.indexOf(callback);
+        if (idx >= 0)
+            handlers.splice(idx, 1);
+    }
+    /** Resolve with the params of the next matching event, or reject after timeoutMs. */
+    waitForEvent(event, predicate = () => true, timeoutMs = this.defaultTimeoutMs) {
+        let handler = () => { };
+        let timer = null;
+        const cancel = () => {
+            this.off(event, handler);
+            if (timer)
+                clearTimeout(timer);
+        };
+        const promise = new Promise((resolve, reject) => {
+            handler = (params) => {
+                if (!predicate(params))
+                    return;
+                cancel();
+                resolve(params);
+            };
+            this.on(event, handler);
+            timer = setTimeout(() => {
+                cancel();
+                reject(new Error(`Timed out after ${timeoutMs}ms waiting for CDP event ${event}`));
+            }, timeoutMs);
+        });
+        return { promise, cancel };
+    }
+    rejectAll(err) {
+        for (const [, req] of this.pendingRequests) {
+            if (req.timer)
+                clearTimeout(req.timer);
+            req.reject(err);
+        }
+        this.pendingRequests.clear();
+    }
     close() {
         if (this.ws) {
             this.ws.close();
             this.ws = null;
         }
+        this.rejectAll(new Error('CDP client closed'));
     }
 }

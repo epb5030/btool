@@ -2,12 +2,18 @@ import * as net from 'node:net';
 import * as fs from 'node:fs';
 import { SOCKET_PATH, DaemonRequest, DaemonResponse } from './server.js';
 
+export const DEFAULT_DAEMON_TIMEOUT_MS = 120000;
+
 export class DaemonClient {
   static isRunning(): boolean {
     return fs.existsSync(SOCKET_PATH);
   }
 
-  static async send(request: DaemonRequest): Promise<DaemonResponse> {
+  /**
+   * Send one request to the daemon. `timeoutMs` bounds the whole round trip
+   * (0 disables it, e.g. for `exec`, which may legitimately run for a long time).
+   */
+  static async send(request: DaemonRequest, timeoutMs = DEFAULT_DAEMON_TIMEOUT_MS): Promise<DaemonResponse> {
     if (!this.isRunning()) {
       throw new Error(`Daemon is not running. Start it first with: btool start --browser [zen|firefox|brave]`);
     }
@@ -15,6 +21,13 @@ export class DaemonClient {
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(SOCKET_PATH);
       let buffer = "";
+      const timer = timeoutMs > 0
+        ? setTimeout(() => {
+            socket.destroy();
+            reject(new Error(`Timed out after ${timeoutMs}ms waiting for the daemon to answer '${request.action}'`));
+          }, timeoutMs)
+        : null;
+      const done = () => { if (timer) clearTimeout(timer); };
 
       socket.on("connect", () => {
         socket.write(JSON.stringify(request) + "\n");
@@ -26,9 +39,11 @@ export class DaemonClient {
           const line = buffer.split("\n")[0];
           try {
             const res: DaemonResponse = JSON.parse(line);
+            done();
             socket.end();
             resolve(res);
           } catch (e) {
+            done();
             socket.end();
             reject(e);
           }
@@ -36,6 +51,7 @@ export class DaemonClient {
       });
 
       socket.on("error", (err: Error) => {
+        done();
         socket.end();
         const errAny = err as Error & { code?: string };
         if (errAny.code === "ECONNREFUSED" || errAny.code === "ECONNRESET") {
