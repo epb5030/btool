@@ -89,9 +89,10 @@ export class DaemonServer {
     try {
       switch (req.action) {
         case 'start': {
-          const { browser = 'zen', headless = true, profile, port = 9222 } = req.payload || {};
-          await this.engine.launch({ browser, headless, profile, port });
-          return { success: true, data: { browser, message: `Launched ${browser}` } };
+          const { browser = 'zen', headless = true, profile, port = 9222, restart = false } = req.payload || {};
+          const restarted = restart && this.engine.isActive;
+          await this.engine.launch({ browser, headless, profile, port, restart });
+          return { success: true, data: { browser, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser}` } };
         }
         case 'navigate': {
           await this.engine.navigate(req.payload.url);
@@ -170,9 +171,15 @@ export class DaemonServer {
     }
   }
 
-  async shutdown(): Promise<void> {
-    await this.engine.close();
+  /** Close the browser and remove the socket, without exiting. */
+  async cleanup(): Promise<void> {
+    this.stopping = true;
     this.releaseSocket();
+    await this.engine.close();
+  }
+
+  async shutdown(): Promise<void> {
+    await this.cleanup();
     process.exit(0);
   }
 }

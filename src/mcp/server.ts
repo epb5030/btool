@@ -3,6 +3,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { BrowserEngine, BrowserType } from '../engine/browser.js';
 import { ShellRunner } from '../engine/shell.js';
+import { installShutdownHandlers } from '../engine/lifecycle.js';
 
 export async function runMCPServer(): Promise<void> {
   const server = new McpServer({
@@ -12,6 +13,10 @@ export async function runMCPServer(): Promise<void> {
 
   const engine = new BrowserEngine();
 
+  // The browser runs detached, so it outlives this process unless we close it. An MCP client
+  // disconnects by closing our stdin; also cover signals and crashes.
+  const { shutdown } = installShutdownHandlers({ cleanup: () => engine.close(), watchStdin: true });
+
   server.tool(
     'browser_start',
     'Start a browser session (Zen Browser, Firefox, or Brave)',
@@ -19,13 +24,15 @@ export async function runMCPServer(): Promise<void> {
       browser: z.enum(['zen', 'firefox', 'brave']).default('zen').describe('Browser target to launch'),
       headless: z.boolean().default(true).describe('Whether to run headless'),
       profile: z.string().optional().describe('Path to specific browser profile directory'),
-      port: z.number().optional().default(9222).describe('Remote debugging port')
+      port: z.number().optional().default(9222).describe('Remote debugging port'),
+      restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing')
     },
-    async ({ browser, headless, profile, port }) => {
+    async ({ browser, headless, profile, port, restart }) => {
       try {
-        await engine.launch({ browser: browser as BrowserType, headless, profile, port });
+        const restarted = restart && engine.isActive;
+        await engine.launch({ browser: browser as BrowserType, headless, profile, port, restart });
         return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: true, browser, port, message: `Started ${browser} browser session on port ${port}` }, null, 2) }]
+          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: true, browser, port, restarted, message: `${restarted ? 'Restarted' : 'Started'} ${browser} browser session on port ${port}` }, null, 2) }]
         };
       } catch (err: any) {
         return {
@@ -289,5 +296,6 @@ export async function runMCPServer(): Promise<void> {
   );
 
   const transport = new StdioServerTransport();
+  server.server.onclose = () => void shutdown('MCP connection closed');
   await server.connect(transport);
 }

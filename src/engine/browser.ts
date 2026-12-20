@@ -78,6 +78,19 @@ export interface LaunchOptions {
   headless?: boolean;
   profile?: string; // path or profile name
   port?: number;
+  /** Close an already-running browser first instead of refusing to start. */
+  restart?: boolean;
+}
+
+/** Thrown when launch() is called while a browser is already running (or starting). */
+export class BrowserAlreadyRunningError extends Error {
+  constructor(public readonly browser: BrowserType | null) {
+    super(
+      `A ${browser ?? 'browser'} session is already running. Stop it first, or start again with restart ` +
+      `(CLI: btool start --restart; MCP: browser_start with restart: true).`
+    );
+    this.name = 'BrowserAlreadyRunningError';
+  }
 }
 
 export class BrowserEngine {
@@ -109,13 +122,31 @@ export class BrowserEngine {
     throw new Error(`Could not find a ${type} executable. Looked for: ${candidates.join(', ')}`);
   }
 
+  private launching = false;
+
+  /** True while a browser is running or being started. */
+  get isActive(): boolean {
+    return this.launching || this.process !== null || this.bidi !== null || this.cdp !== null;
+  }
+
   async launch(options: LaunchOptions): Promise<void> {
+    // Checked before the try below: a refused second start must not close the running browser.
+    if (this.isActive) {
+      if (!options.restart || this.launching) throw new BrowserAlreadyRunningError(this.activeBrowser);
+      await this.close();
+    }
+
+    this.launching = true;
+    this.consoleLogs = [];
+    this.networkEvents = [];
     try {
       await this.doLaunch(options);
     } catch (err) {
       // Never leave a half-started browser or its temp profile behind.
       await this.close();
       throw err;
+    } finally {
+      this.launching = false;
     }
   }
 

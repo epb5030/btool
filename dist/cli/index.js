@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
 import { ProfileManager } from '../engine/profile.js';
+import { installShutdownHandlers } from '../engine/lifecycle.js';
 export async function handleCLI(args) {
     const command = args[0];
     if (!command || command === '--help' || command === '-h') {
@@ -14,6 +15,8 @@ export async function handleCLI(args) {
     // Internal daemon runner
     if (command === '__daemon__') {
         const server = new DaemonServer();
+        // Close the browser on SIGTERM/SIGINT/SIGHUP or a crash. No stdin watch: the daemon's stdin is /dev/null.
+        installShutdownHandlers({ cleanup: () => server.cleanup() });
         await server.start();
         return;
     }
@@ -23,6 +26,7 @@ export async function handleCLI(args) {
             let headless = true;
             let profile;
             let port = 9222;
+            let restart = false;
             for (let i = 1; i < args.length; i++) {
                 if (args[i] === '--browser' && args[i + 1]) {
                     browser = args[++i];
@@ -38,6 +42,9 @@ export async function handleCLI(args) {
                 }
                 else if (args[i] === '--port' && args[i + 1]) {
                     port = parseInt(args[++i], 10);
+                }
+                else if (args[i] === '--restart') {
+                    restart = true;
                 }
             }
             if (!DaemonClient.isRunning()) {
@@ -58,10 +65,10 @@ export async function handleCLI(args) {
             }
             const res = await DaemonClient.send({
                 action: 'start',
-                payload: { browser, headless, profile, port }
+                payload: { browser, headless, profile, port, restart }
             });
             if (res.success) {
-                console.log(`✓ Started session with ${browser} (headless: ${headless})`);
+                console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless})`);
             }
             else {
                 console.error(`✗ Error: ${res.error}`);
@@ -423,7 +430,7 @@ btool - Cross-browser CLI & MCP Automation Tool
 Targeting Zen Browser, Firefox, and Brave with CLI Execution
 
 USAGE:
-  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>]
+  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>] [--restart]
   btool navigate <url>
   btool snapshot
   btool elements

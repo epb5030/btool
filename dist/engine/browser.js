@@ -74,6 +74,16 @@ function resolveOnPath(name) {
     }
     return null;
 }
+/** Thrown when launch() is called while a browser is already running (or starting). */
+export class BrowserAlreadyRunningError extends Error {
+    browser;
+    constructor(browser) {
+        super(`A ${browser ?? 'browser'} session is already running. Stop it first, or start again with restart ` +
+            `(CLI: btool start --restart; MCP: browser_start with restart: true).`);
+        this.browser = browser;
+        this.name = 'BrowserAlreadyRunningError';
+    }
+}
 export class BrowserEngine {
     process = null;
     bidi = null;
@@ -101,7 +111,21 @@ export class BrowserEngine {
         }
         throw new Error(`Could not find a ${type} executable. Looked for: ${candidates.join(', ')}`);
     }
+    launching = false;
+    /** True while a browser is running or being started. */
+    get isActive() {
+        return this.launching || this.process !== null || this.bidi !== null || this.cdp !== null;
+    }
     async launch(options) {
+        // Checked before the try below: a refused second start must not close the running browser.
+        if (this.isActive) {
+            if (!options.restart || this.launching)
+                throw new BrowserAlreadyRunningError(this.activeBrowser);
+            await this.close();
+        }
+        this.launching = true;
+        this.consoleLogs = [];
+        this.networkEvents = [];
         try {
             await this.doLaunch(options);
         }
@@ -109,6 +133,9 @@ export class BrowserEngine {
             // Never leave a half-started browser or its temp profile behind.
             await this.close();
             throw err;
+        }
+        finally {
+            this.launching = false;
         }
     }
     async doLaunch(options) {
