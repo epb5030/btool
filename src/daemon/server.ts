@@ -21,6 +21,20 @@ export interface DaemonResponse {
 export class DaemonServer {
   private engine = new BrowserEngine();
   private server: net.Server | null = null;
+  private stopping = false;
+
+  /** Stop listening and remove the socket file; already-open connections can still be answered. */
+  private releaseSocket(): void {
+    if (this.server) {
+      this.server.close();
+      this.server = null;
+    }
+    try {
+      fs.unlinkSync(SOCKET_PATH);
+    } catch {
+      // already gone
+    }
+  }
 
   async start(): Promise<void> {
     if (fs.existsSync(SOCKET_PATH)) {
@@ -43,11 +57,20 @@ export class DaemonServer {
           if (!line.trim()) continue;
           try {
             const req: DaemonRequest = JSON.parse(line);
-            const res = await this.handleRequest(req);
-            socket.write(JSON.stringify(res) + '\n');
-            if (req.action === 'stop') {
-              setTimeout(() => this.shutdown(), 200);
+            if (this.stopping && req.action !== 'stop') {
+              socket.write(JSON.stringify({ success: false, error: 'Daemon is shutting down; run the command again' }) + '\n');
+              continue;
             }
+            if (req.action === 'stop') {
+              // Stop taking new work *before* answering, so a `start` issued right after
+              // `stop` finds no socket and spawns a fresh daemon instead of reaching this one.
+              this.stopping = true;
+              this.releaseSocket();
+            }
+            const res = await this.handleRequest(req);
+            socket.write(JSON.stringify(res) + '\n', () => {
+              if (req.action === 'stop') void this.shutdown();
+            });
           } catch (err: any) {
             socket.write(JSON.stringify({ success: false, error: err.message }) + '\n');
           }
@@ -147,17 +170,7 @@ export class DaemonServer {
 
   async shutdown(): Promise<void> {
     await this.engine.close();
-    if (this.server) {
-      this.server.close();
-      this.server = null;
-    }
-    if (fs.existsSync(SOCKET_PATH)) {
-      try {
-        fs.unlinkSync(SOCKET_PATH);
-      } catch {
-        // ignore
-      }
-    }
+    this.releaseSocket();
     process.exit(0);
   }
 }

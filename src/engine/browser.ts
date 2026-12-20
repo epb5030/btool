@@ -139,6 +139,9 @@ export class BrowserEngine {
     } else if (browser === 'brave') {
       if (headless) args.push('--headless=new');
       args.push(`--user-data-dir=${profileDir}`);
+      if (this.resolvedProfile.profileDirectory) {
+        args.push(`--profile-directory=${this.resolvedProfile.profileDirectory}`);
+      }
       args.push(`--remote-debugging-port=${port}`);
       args.push('--no-first-run', '--no-default-browser-check');
     }

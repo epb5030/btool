@@ -7,10 +7,48 @@ import { BrowserType } from './browser.js';
 const OWNER_FILE = '.btool-owner';
 
 export interface ResolvedProfile {
+  /** Firefox/Zen: the profile directory. Brave: the user-data-dir. */
   path: string;
   isEphemeral: boolean;
   isClonedFromExisting: boolean;
+  /** Brave only: the profile directory inside `path`, passed as --profile-directory. */
+  profileDirectory?: string;
 }
+
+/** Chromium profile files worth cloning: session, logins, settings and site storage. */
+const CHROMIUM_PROFILE_FILES = [
+  'Cookies',
+  'Cookies-journal',
+  'Login Data',
+  'Login Data-journal',
+  'Login Data For Account',
+  'Login Data For Account-journal',
+  'Web Data',
+  'Web Data-journal',
+  'Preferences',
+  'Secure Preferences',
+  'Bookmarks',
+  'History',
+  'History-journal',
+  'Favicons',
+  'Favicons-journal'
+];
+
+const CHROMIUM_PROFILE_DIRS = [
+  'Network', // Cookies live in Network/Cookies on some builds
+  'Local Storage', // older builds
+  'LocalStorage', // newer builds dropped the space
+  'Session Storage',
+  'SessionStorage',
+  'IndexedDB',
+  'WebStorage'
+];
+
+/** Chromium lock files that must never be copied, or the clone looks "in use". */
+const CHROMIUM_LOCK_FILES = new Set(['SingletonLock', 'SingletonCookie', 'SingletonSocket', 'LOCK', 'lockfile']);
+
+/** Name of the profile directory inside a cloned Brave user-data-dir. */
+export const CLONED_CHROMIUM_PROFILE = 'Default';
 
 export class ProfileManager {
   static async resolveProfile(browser: BrowserType, profileNameOrPath?: string): Promise<ResolvedProfile> {
@@ -21,7 +59,7 @@ export class ProfileManager {
 
     // 1. Check if directly a directory path
     if (fsSync.existsSync(profileNameOrPath) && fsSync.statSync(profileNameOrPath).isDirectory()) {
-      return this.prepareProfile(profileNameOrPath, browser);
+      return this.prepareProfile(path.resolve(profileNameOrPath), browser);
     }
 
     // 2. Resolve named profile from browser profiles.ini
@@ -59,6 +97,53 @@ export class ProfileManager {
     }
   }
 
+  /** Brave user-data-dirs, native and Flatpak. */
+  static braveUserDataDirs(): string[] {
+    const home = os.homedir();
+    return [
+      path.join(home, '.config', 'BraveSoftware', 'Brave-Browser'),
+      path.join(home, '.var', 'app', 'com.brave.Browser', 'config', 'BraveSoftware', 'Brave-Browser')
+    ];
+  }
+
+  /**
+   * Find a Brave profile directory by directory name ("Default", "Profile 1") or by the
+   * display name shown in Brave's profile menu (from Local State's profile.info_cache).
+   */
+  static findBraveProfileDir(name: string, userDataDirs = this.braveUserDataDirs()): string | null {
+    const wanted = name.toLowerCase();
+    for (const base of userDataDirs) {
+      if (!fsSync.existsSync(base)) continue;
+      const infoCache: Record<string, { name?: string }> = this.readLocalState(base)?.profile?.info_cache || {};
+
+      const candidates = new Set<string>(Object.keys(infoCache));
+      try {
+        for (const entry of fsSync.readdirSync(base)) candidates.add(entry);
+      } catch {
+        // unreadable base dir; fall back to info_cache only
+      }
+
+      for (const dir of candidates) {
+        const full = path.join(base, dir);
+        if (!this.isChromiumProfileDir(full)) continue;
+        if (dir.toLowerCase() === wanted || infoCache[dir]?.name?.toLowerCase() === wanted) return full;
+      }
+    }
+    return null;
+  }
+
+  private static readLocalState(userDataDir: string): any {
+    try {
+      return JSON.parse(fsSync.readFileSync(path.join(userDataDir, 'Local State'), 'utf-8'));
+    } catch {
+      return null;
+    }
+  }
+
+  private static isChromiumProfileDir(dir: string): boolean {
+    return fsSync.existsSync(path.join(dir, 'Preferences'));
+  }
+
   private static async findProfileDirByName(browser: BrowserType, name: string): Promise<string | null> {
     const home = os.homedir();
     const iniCandidates: Record<BrowserType, string[]> = {
@@ -70,16 +155,11 @@ export class ProfileManager {
         path.join(home, '.config', 'mozilla', 'firefox', 'profiles.ini'),
         path.join(home, '.mozilla', 'firefox', 'profiles.ini')
       ],
-      brave: [
-        path.join(home, '.config', 'BraveSoftware', 'Brave-Browser')
-      ]
+      brave: []
     };
 
     if (browser === 'brave') {
-      const baseDir = iniCandidates.brave[0];
-      const target = name.toLowerCase() === 'default' ? 'Default' : name;
-      const full = path.join(baseDir, target);
-      return fsSync.existsSync(full) ? full : null;
+      return this.findBraveProfileDir(name);
     }
 
     for (const iniPath of iniCandidates[browser]) {
@@ -123,6 +203,78 @@ export class ProfileManager {
   }
 
   private static async prepareProfile(originalPath: string, browser: BrowserType): Promise<ResolvedProfile> {
+    if (browser === 'brave') return this.prepareChromiumProfile(originalPath);
+    return this.prepareFirefoxProfile(originalPath, browser);
+  }
+
+  /**
+   * Clone a Brave (Chromium) profile into a fresh temp user-data-dir:
+   *
+   *   <clone>/Local State          copied from the source user-data-dir
+   *   <clone>/Default/...          the profile's cookies, logins, prefs and storage
+   *
+   * `source` may be a profile directory (contains Preferences, e.g. .../Brave-Browser/Default)
+   * or a whole user-data-dir (contains Local State), in which case its last-used profile is cloned.
+   * Like the Firefox path, this never points Brave at the live directory, so the user's
+   * running Brave keeps its lock.
+   */
+  private static async prepareChromiumProfile(source: string): Promise<ResolvedProfile> {
+    let profileDir: string;
+    let userDataDir: string | null;
+
+    if (this.isChromiumProfileDir(source)) {
+      profileDir = source;
+      const parent = path.dirname(source);
+      userDataDir = fsSync.existsSync(path.join(parent, 'Local State')) ? parent : null;
+    } else if (fsSync.existsSync(path.join(source, 'Local State'))) {
+      userDataDir = source;
+      const lastUsed: string = this.readLocalState(source)?.profile?.last_used || 'Default';
+      profileDir = path.join(source, lastUsed);
+      if (!this.isChromiumProfileDir(profileDir)) {
+        throw new Error(`Brave user-data-dir '${source}' has no profile '${lastUsed}'. Pass the profile directory itself, e.g. '${path.join(source, 'Default')}'.`);
+      }
+    } else {
+      throw new Error(`'${source}' is not a Brave profile: expected a profile directory containing 'Preferences' or a user-data-dir containing 'Local State'.`);
+    }
+
+    const clonedPath = await this.createTempProfile('brave', 'cloned');
+    const clonedProfile = path.join(clonedPath, CLONED_CHROMIUM_PROFILE);
+    await fs.mkdir(clonedProfile, { recursive: true });
+
+    // Local State carries os_crypt settings Chromium needs to decrypt cookies and logins.
+    if (userDataDir) {
+      await this.copyIfExists(path.join(userDataDir, 'Local State'), path.join(clonedPath, 'Local State'));
+    }
+
+    for (const file of CHROMIUM_PROFILE_FILES) {
+      await this.copyIfExists(path.join(profileDir, file), path.join(clonedProfile, file));
+    }
+    for (const dir of CHROMIUM_PROFILE_DIRS) {
+      const src = path.join(profileDir, dir);
+      if (!fsSync.existsSync(src)) continue;
+      try {
+        await fs.cp(src, path.join(clonedProfile, dir), {
+          recursive: true,
+          filter: (p) => !CHROMIUM_LOCK_FILES.has(path.basename(p))
+        });
+      } catch {
+        // ignore non-critical copy error
+      }
+    }
+
+    return { path: clonedPath, isEphemeral: true, isClonedFromExisting: true, profileDirectory: CLONED_CHROMIUM_PROFILE };
+  }
+
+  private static async copyIfExists(src: string, dest: string): Promise<void> {
+    if (!fsSync.existsSync(src)) return;
+    try {
+      await fs.copyFile(src, dest);
+    } catch {
+      // ignore non-critical copy error
+    }
+  }
+
+  private static async prepareFirefoxProfile(originalPath: string, browser: BrowserType): Promise<ResolvedProfile> {
     // ALWAYS clone cookies, storage, logins, and preferences into a dedicated temporary sandbox.
     // This guarantees btool NEVER locks the user's live profile directory, allowing
     // you to open and use your desktop Firefox or Zen anytime without collision or lock contention.

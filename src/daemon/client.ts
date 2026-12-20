@@ -21,6 +21,7 @@ export class DaemonClient {
     return new Promise((resolve, reject) => {
       const socket = net.createConnection(SOCKET_PATH);
       let buffer = "";
+      let answered = false;
       const timer = timeoutMs > 0
         ? setTimeout(() => {
             socket.destroy();
@@ -39,10 +40,12 @@ export class DaemonClient {
           const line = buffer.split("\n")[0];
           try {
             const res: DaemonResponse = JSON.parse(line);
+            answered = true;
             done();
             socket.end();
             resolve(res);
           } catch (e) {
+            answered = true;
             done();
             socket.end();
             reject(e);
@@ -50,7 +53,15 @@ export class DaemonClient {
         }
       });
 
+      socket.on("close", () => {
+        // A daemon that exits (or is shutting down) without answering must not leave us waiting.
+        if (answered) return;
+        done();
+        reject(new Error(`The daemon closed the connection without answering '${request.action}'. Run the command again.`));
+      });
+
       socket.on("error", (err: Error) => {
+        answered = true;
         done();
         socket.end();
         const errAny = err as Error & { code?: string };
