@@ -1,11 +1,9 @@
 import { spawn } from 'node:child_process';
-import * as fs from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
-import { ProfileManager } from '../engine/profile.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
+import { sweepStaleDirs } from '../engine/sweep.js';
 
 export async function handleCLI(args: string[]): Promise<void> {
   const command = args[0];
@@ -35,6 +33,10 @@ export async function handleCLI(args: string[]): Promise<void> {
       for (let i = 1; i < args.length; i++) {
         if (args[i] === '--browser' && args[i + 1]) {
           browser = args[++i];
+          if (!(BROWSERS as readonly string[]).includes(browser)) {
+            console.error(`✗ Error: unknown browser '${browser}'. Use one of: ${BROWSERS.join(', ')}`);
+            process.exit(1);
+          }
         } else if (args[i] === '--headful') {
           headless = false;
         } else if (args[i] === '--headless') {
@@ -42,7 +44,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         } else if (args[i] === '--profile' && args[i + 1]) {
           profile = args[++i];
         } else if (args[i] === '--port' && args[i + 1]) {
-          port = parseInt(args[++i], 10);
+          port = parsePort(args[++i]);
         } else if (args[i] === '--restart') {
           restart = true;
         }
@@ -50,7 +52,7 @@ export async function handleCLI(args: string[]): Promise<void> {
 
       if (!DaemonClient.isRunning()) {
         // A live daemon may still be using an old profile.
-        await sweepTmpDir();
+        await sweepStaleDirs({ log: (msg) => console.log(msg) });
 
         // Spawn background daemon process
         const binPath = process.argv[1];
@@ -386,6 +388,17 @@ export async function handleCLI(args: string[]): Promise<void> {
   }
 }
 
+const BROWSERS = ['zen', 'firefox', 'brave'] as const;
+
+function parsePort(value: string): number {
+  const n = Number(value);
+  if (!/^\d+$/.test(value) || n < 1 || n > 65535) {
+    console.error(`✗ Error: --port expects a number from 1 to 65535, got '${value}'`);
+    process.exit(1);
+  }
+  return n;
+}
+
 function parseMs(value: string, flag: string): number {
   const n = Number(value);
   if (!Number.isFinite(n) || n < 0 || !/^\d+$/.test(value)) {
@@ -393,34 +406,6 @@ function parseMs(value: string, flag: string): number {
     process.exit(1);
   }
   return n;
-}
-
-async function sweepTmpDir(): Promise<void> {
-  const tmpDirs = new Set([tmpdir(), '/tmp', '/home/buchhalt/.hermes/cache/scratch'].map((dir) => path.resolve(dir)));
-  for (const dir of tmpDirs) {
-    let entries: string[];
-    try {
-      entries = await fs.readdir(dir);
-    } catch {
-      // Missing or inaccessible scan roots are nonfatal.
-      continue;
-    }
-
-    for (const entry of entries) {
-      if (!entry.startsWith('btool-')) continue;
-      const fullPath = path.join(dir, entry);
-      try {
-        const stats = await fs.stat(fullPath);
-        if (stats.isDirectory() && Date.now() - stats.mtimeMs > 86400000) {
-          if (await ProfileManager.hasLiveOwner(fullPath)) continue;
-          await fs.rm(fullPath, { recursive: true });
-          console.log(`🧹 Removed stale daemon directory: ${fullPath}`);
-        }
-      } catch {
-        // One entry may disappear or be inaccessible; keep scanning.
-      }
-    }
-  }
 }
 
 function printHelp(): void {
@@ -445,6 +430,9 @@ USAGE:
   btool status
   btool stop
   btool --mcp
+
+ENVIRONMENT:
+  BTOOL_SWEEP_DIRS   Extra directories (separated like PATH) to clean of stale btool-* dirs on start
 
 EXAMPLES:
   btool start --browser zen

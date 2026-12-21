@@ -5,9 +5,9 @@ import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { ProfileManager } from '../../dist/engine/profile.js';
+import { sweepStaleDirs, defaultSweepRoots, STALE_AFTER_MS } from '../../dist/engine/sweep.js';
 
 // Test utilities
-const OWNER_FILE = '.btool-owner';
 
 async function createTestDir(prefix = 'test-'): Promise<string> {
   return fs.mkdtemp(path.join(os.tmpdir(), `btool-${prefix}`));
@@ -21,50 +21,16 @@ async function cleanupTestDir(dir: string): Promise<void> {
   }
 }
 
-// Mock sweepTmpDir logic for testing (copied from cli/index.ts)
-async function sweepTmpDir(): Promise<void> {
-  const tmpDirs = new Set([os.tmpdir(), '/tmp'].map((dir) => path.resolve(dir)));
-  for (const dir of tmpDirs) {
-    let entries: string[];
-    try {
-      entries = await fs.readdir(dir);
-    } catch {
-      continue;
-    }
-
-    for (const entry of entries) {
-      if (!entry.startsWith('btool-')) continue;
-      const fullPath = path.join(dir, entry);
-      try {
-        const stats = await fs.stat(fullPath);
-        if (stats.isDirectory() && Date.now() - stats.mtimeMs > 86400000) {
-          if (await ProfileManager.hasLiveOwner(fullPath)) continue;
-          await fs.rm(fullPath, { recursive: true });
-        }
-      } catch {
-        // One entry may disappear or be inaccessible; keep scanning.
-      }
-    }
-  }
-}
-
-// Mock Date.now for testing
-const realDateNow = Date.now;
-let mockNow: number | null = null;
-
-function setMockNow(ms: number): void {
-  mockNow = ms;
-  Date.now = () => mockNow;
-}
-
-function restoreDateNow(): void {
-  Date.now = realDateNow;
-  mockNow = null;
-}
-
 describe('ProfileManager', () => {
   let testDir: string;
   let originalProfile: string;
+  // Every cloned profile a test creates, so none are left in /tmp.
+  const clones: string[] = [];
+  const prepare = async (src: string, browser: 'zen' | 'firefox' | 'brave') => {
+    const result = await ProfileManager.prepareProfile(src, browser);
+    clones.push(result.path);
+    return result;
+  };
 
   beforeEach(async () => {
     // Create a fake "original profile" with some files
@@ -95,11 +61,12 @@ describe('ProfileManager', () => {
   afterEach(async () => {
     await cleanupTestDir(originalProfile);
     await cleanupTestDir(testDir);
+    for (const dir of clones.splice(0)) await cleanupTestDir(dir);
   });
 
   describe('prepareProfile', () => {
     test('creates a cloned temp profile with all required files', async () => {
-      const result = await ProfileManager.prepareProfile(originalProfile, 'zen');
+      const result = await prepare(originalProfile, 'zen');
       
       assert.strictEqual(result.isEphemeral, true);
       assert.strictEqual(result.isClonedFromExisting, true);
@@ -122,7 +89,7 @@ describe('ProfileManager', () => {
     });
 
     test('creates .btool-owner marker with current PID', async () => {
-      const result = await ProfileManager.prepareProfile(originalProfile, 'zen');
+      const result = await prepare(originalProfile, 'zen');
       const ownerFile = path.join(result.path, '.btool-owner');
       
       assert.ok(fsSync.existsSync(ownerFile));
@@ -135,7 +102,7 @@ describe('ProfileManager', () => {
       await fs.unlink(path.join(originalProfile, 'key4.db'));
       await fs.unlink(path.join(originalProfile, 'cert9.db'));
       
-      const result = await ProfileManager.prepareProfile(originalProfile, 'zen');
+      const result = await prepare(originalProfile, 'zen');
       
       // Should still succeed, just not copy missing files
       assert.ok(fsSync.existsSync(path.join(result.path, 'cookies.sqlite')));
@@ -143,8 +110,8 @@ describe('ProfileManager', () => {
     });
 
     test('returns different temp dir for each call', async () => {
-      const result1 = await ProfileManager.prepareProfile(originalProfile, 'zen');
-      const result2 = await ProfileManager.prepareProfile(originalProfile, 'zen');
+      const result1 = await prepare(originalProfile, 'zen');
+      const result2 = await prepare(originalProfile, 'zen');
       
       assert.notStrictEqual(result1.path, result2.path);
     });
@@ -224,83 +191,122 @@ describe('ProfileManager', () => {
   });
 });
 
-describe('sweepTmpDir', () => {
-  let testSweepDir: string;
+describe('sweepStaleDirs', () => {
+  // Scan only a private root, so the tests never touch the real /tmp.
+  let root: string;
+  const DAY = STALE_AFTER_MS;
+  const NOW = Date.now();
 
   beforeEach(async () => {
-    testSweepDir = await createTestDir('sweep-test-');
+    root = await fs.mkdtemp(path.join(os.tmpdir(), 'sweep-root-'));
   });
 
   afterEach(async () => {
-    restoreDateNow();
-    await cleanupTestDir(testSweepDir);
+    await cleanupTestDir(root);
   });
 
-  test('removes stale btool- directories older than 24 hours with no live owner', async () => {
-    // Create a stale directory directly in tmp (sweep only scans top level)
-    const staleDir = path.join(os.tmpdir(), 'btool-zen-ephemeral-stale-test');
-    await fs.mkdir(staleDir, { recursive: true });
-    await fs.writeFile(path.join(staleDir, '.btool-owner'), '99999'); // dead PID
-    
-    // Set directory mtime to 25 hours ago
-    const oldTime = new Date(realDateNow() - 90000000); // 25 hours ago
-    await fs.utimes(staleDir, oldTime, oldTime);
-    
-    // Mock Date.now to be "now" (so directory appears 25 hours old)
-    setMockNow(realDateNow());
-    
+  async function makeDir(name: string, ageMs: number, owner?: string): Promise<string> {
+    const dir = path.join(root, name);
+    await fs.mkdir(dir);
+    if (owner !== undefined) await fs.writeFile(path.join(dir, '.btool-owner'), owner);
+    const t = new Date(NOW - ageMs);
+    await fs.utimes(dir, t, t);
+    return dir;
+  }
+
+  const sweep = () => sweepStaleDirs({ roots: [root], now: () => NOW });
+
+  test('removes btool- directories older than 24 hours whose owner is dead', async () => {
+    const stale = await makeDir('btool-zen-ephemeral-old', DAY + 3600000, '99999');
+    const noOwner = await makeDir('btool-brave-cloned-old', DAY + 3600000);
+    assert.deepStrictEqual((await sweep()).sort(), [noOwner, stale].sort());
+    assert.ok(!fsSync.existsSync(stale));
+    assert.ok(!fsSync.existsSync(noOwner));
+  });
+
+  test('keeps an old directory whose owner is still alive', async () => {
+    const live = await makeDir('btool-zen-cloned-live', DAY + 3600000, String(process.pid));
+    assert.deepStrictEqual(await sweep(), []);
+    assert.ok(fsSync.existsSync(live));
+  });
+
+  test('keeps directories younger than 24 hours, even with a dead owner', async () => {
+    const recent = await makeDir('btool-zen-ephemeral-recent', DAY - 3600000, '99999');
+    assert.deepStrictEqual(await sweep(), []);
+    assert.ok(fsSync.existsSync(recent));
+  });
+
+  test('ignores entries that are not btool- directories', async () => {
+    const other = await makeDir('other-temp-dir', DAY * 2, '99999');
+    await fs.writeFile(path.join(root, 'btool-screenshot-1.png'), 'png');
+    const t = new Date(NOW - DAY * 2);
+    await fs.utimes(path.join(root, 'btool-screenshot-1.png'), t, t);
+    assert.deepStrictEqual(await sweep(), []);
+    assert.ok(fsSync.existsSync(other));
+    assert.ok(fsSync.existsSync(path.join(root, 'btool-screenshot-1.png')));
+  });
+
+  test('does not follow a btool- symlink to a directory elsewhere', async () => {
+    const target = await fs.mkdtemp(path.join(os.tmpdir(), 'sweep-target-'));
     try {
-      await sweepTmpDir();
-      // Should not throw
-      assert.ok(!fsSync.existsSync(staleDir), 'Stale directory should be removed');
+      await fs.writeFile(path.join(target, 'keep'), 'x');
+      await fs.symlink(target, path.join(root, 'btool-link'));
+      assert.deepStrictEqual(await sweep(), []);
+      assert.ok(fsSync.existsSync(path.join(target, 'keep')));
     } finally {
-      restoreDateNow();
+      await cleanupTestDir(target);
     }
   });
 
-  test('preserves directory with live owner', async () => {
-    const liveDir = path.join(testSweepDir, 'btool-zen-cloned-live');
-    await fs.mkdir(liveDir, { recursive: true });
-    await fs.writeFile(path.join(liveDir, '.btool-owner'), String(process.pid));
-    
-    setMockNow(realDateNow() - 86400001);
-    
-    try {
-      await sweepTmpDir();
-      assert.ok(fsSync.existsSync(liveDir), 'Live directory should be preserved');
-    } finally {
-      restoreDateNow();
-    }
+  test('missing roots are skipped', async () => {
+    assert.deepStrictEqual(await sweepStaleDirs({ roots: [path.join(root, 'nope')], now: () => NOW }), []);
   });
 
-  test('preserves directory younger than 24 hours', async () => {
-    const recentDir = path.join(testSweepDir, 'btool-zen-ephemeral-recent');
-    await fs.mkdir(recentDir, { recursive: true });
-    await fs.writeFile(path.join(recentDir, '.btool-owner'), '99999'); // dead PID but recent
-    
-    setMockNow(realDateNow() - 3600000); // 1 hour ago
-    
-    try {
-      await sweepTmpDir();
-      assert.ok(fsSync.existsSync(recentDir), 'Recent directory should be preserved');
-    } finally {
-      restoreDateNow();
-    }
+  test('default roots are the temp dir and /tmp, plus BTOOL_SWEEP_DIRS', () => {
+    const roots = defaultSweepRoots({ BTOOL_SWEEP_DIRS: ['/a/b', '/c'].join(path.delimiter) });
+    assert.ok(roots.includes(path.resolve(os.tmpdir())));
+    assert.ok(roots.includes('/tmp'));
+    assert.ok(roots.includes('/a/b') && roots.includes('/c'));
+    assert.strictEqual(new Set(roots).size, roots.length, 'no duplicates');
+    assert.ok(!defaultSweepRoots({}).some((r) => r.includes('hermes')), 'no machine-specific roots');
+  });
+});
+
+describe('parseProfilesIni', () => {
+  const base = '/home/u/.config/mozilla/firefox';
+  const ini = [
+    '[General]', 'StartWithLastProfile=1', 'Version=2', '',
+    '[Profile1]', 'Name=old-default', 'IsRelative=1', 'Path=Profiles/aaa.default', 'Default=1', '',
+    '[Profile0]', 'Name=default-release', 'IsRelative=1', 'Path=Profiles/bbb.default-release', '',
+    '[Profile2]', 'Name=Work', 'IsRelative=0', 'Path=/data/ff/work', '',
+    '[Install4F96D1932A9F858E]', 'Default=Profiles/bbb.default-release', 'Locked=1', ''
+  ].join('\n');
+  const parse = (name: string, content = ini) => ProfileManager.parseProfilesIni(content, base, name);
+
+  test('"default" is the [Install…] default, not an older Default=1 profile', () => {
+    assert.strictEqual(parse('default'), path.join(base, 'Profiles/bbb.default-release'));
   });
 
-  test('ignores non-btool- directories', async () => {
-    const otherDir = path.join(testSweepDir, 'other-temp-dir');
-    await fs.mkdir(otherDir, { recursive: true });
-    await fs.writeFile(path.join(otherDir, 'some-file'), 'content');
-    
-    setMockNow(realDateNow() - 86400001);
-    
-    try {
-      await sweepTmpDir();
-      assert.ok(fsSync.existsSync(otherDir), 'Non-btool directory should be ignored');
-    } finally {
-      restoreDateNow();
-    }
+  test('without an [Install…] section, "default" falls back to Default=1', () => {
+    const legacy = ini.replace(/\[Install[^]*$/, '');
+    assert.strictEqual(parse('default', legacy), path.join(base, 'Profiles/aaa.default'));
+  });
+
+  test('exact names win over substring matches', () => {
+    // "old-default" contains "default", but only the exact Name= match should be picked.
+    assert.strictEqual(parse('old-default'), path.join(base, 'Profiles/aaa.default'));
+    assert.strictEqual(parse('work'), '/data/ff/work');
+  });
+
+  test('directory names and then substrings match last', () => {
+    assert.strictEqual(parse('bbb.default-release'), path.join(base, 'Profiles/bbb.default-release'));
+    assert.strictEqual(parse('aaa'), path.join(base, 'Profiles/aaa.default'));
+    assert.strictEqual(parse('nope'), null);
+  });
+
+  test('handles CRLF line endings and comments', () => {
+    const crlf = '; comment\r\n[Profile0]\r\nName=Main\r\nPath=Profiles/x.main\r\n';
+    assert.strictEqual(parse('main', crlf), path.join(base, 'Profiles/x.main'));
   });
 });
 

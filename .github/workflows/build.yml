@@ -29,6 +29,9 @@ jobs:
           git add --intent-to-add -- dist/
           git diff --exit-code HEAD -- dist/
 
+      - name: Type-check tests
+        run: npm run typecheck
+
       - name: Run tests
         run: npm test
 

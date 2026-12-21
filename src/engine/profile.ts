@@ -173,36 +173,63 @@ export class ProfileManager {
     return null;
   }
 
-  private static parseProfilesIni(content: string, baseDir: string, targetName: string): string | null {
-    const sections = content.split(/\[Profile\d+\]/g).slice(1);
-    let defaultProfilePath: string | null = null;
-
-    for (const sec of sections) {
-      const lines = sec.split('\n');
-      let name = '';
-      let relPath = '';
-      let isDefault = false;
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith('Name=')) name = trimmed.substring(5).trim();
-        if (trimmed.startsWith('Path=')) relPath = trimmed.substring(5).trim();
-        if (trimmed.startsWith('Default=1')) isDefault = true;
-      }
-
-      if (relPath) {
-        const full = path.resolve(baseDir, relPath);
-        if (isDefault) defaultProfilePath = full;
-        if (targetName.toLowerCase() === 'default' && isDefault) return full;
-        if (name.toLowerCase() === targetName.toLowerCase()) return full;
-        if (relPath.toLowerCase().includes(targetName.toLowerCase())) return full;
+  /** Parse an INI file into sections of key/value pairs (keys keep their case). */
+  static parseIni(content: string): Array<{ name: string; values: Record<string, string> }> {
+    const sections: Array<{ name: string; values: Record<string, string> }> = [];
+    let current: { name: string; values: Record<string, string> } | null = null;
+    for (const raw of content.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith(';') || line.startsWith('#')) continue;
+      const header = line.match(/^\[(.+)\]$/);
+      if (header) {
+        current = { name: header[1], values: {} };
+        sections.push(current);
+      } else if (current) {
+        const eq = line.indexOf('=');
+        if (eq > 0) current.values[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
       }
     }
-
-    return null;
+    return sections;
   }
 
-  private static async prepareProfile(originalPath: string, browser: BrowserType): Promise<ResolvedProfile> {
+  /**
+   * Resolve a Firefox/Zen profile from profiles.ini by name, in order of confidence:
+   * "default" → the [Install…] section's Default= (what current Firefox and Zen actually open),
+   * then a [Profile…] with Default=1; otherwise an exact Name= match, an exact directory
+   * name match, and only then a substring of the directory name (e.g. "default-release").
+   */
+  static parseProfilesIni(content: string, baseDir: string, targetName: string): string | null {
+    const sections = this.parseIni(content);
+    const wanted = targetName.trim().toLowerCase();
+    const resolveDir = (relPath: string, isRelative: string | undefined) =>
+      isRelative === '0' ? path.resolve(relPath) : path.resolve(baseDir, relPath);
+
+    const profiles = sections
+      .filter((sec) => /^Profile\d+$/i.test(sec.name) && sec.values.Path)
+      .map((sec) => ({
+        name: (sec.values.Name || '').toLowerCase(),
+        dirName: path.basename(sec.values.Path).toLowerCase(),
+        isDefault: sec.values.Default === '1',
+        full: resolveDir(sec.values.Path, sec.values.IsRelative)
+      }));
+
+    if (wanted === 'default') {
+      const install = sections.find((sec) => /^Install/i.test(sec.name) && sec.values.Default);
+      // Install sections store the path relative to profiles.ini, or absolute; resolve() handles both.
+      if (install) return path.resolve(baseDir, install.values.Default);
+      const flagged = profiles.find((p) => p.isDefault);
+      if (flagged) return flagged.full;
+    }
+
+    return (
+      profiles.find((p) => p.name === wanted)?.full ??
+      profiles.find((p) => p.dirName === wanted)?.full ??
+      profiles.find((p) => p.dirName.includes(wanted))?.full ??
+      null
+    );
+  }
+
+  static async prepareProfile(originalPath: string, browser: BrowserType): Promise<ResolvedProfile> {
     if (browser === 'brave') return this.prepareChromiumProfile(originalPath);
     return this.prepareFirefoxProfile(originalPath, browser);
   }

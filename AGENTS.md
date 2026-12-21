@@ -19,6 +19,6 @@ Full build history, architecture table, design decisions and known gaps: [docs/h
 
 ## State (as of the 2026-11-30 check)
 
-- No test suite — verification is manual smoke tests. The passing command set is recorded in the handoff's *Verification* section; keep it green rather than inventing a new ritual.
+- Unit tests: `npm run build && npm test` (they import the built `dist/`), and `npm run typecheck` for `src/` plus the tests; CI runs all three. They need no browser. Browser behaviour is still checked by the manual smoke tests in the handoff's *Verification* section; keep those green too.
 - Brave CDP is the least-tested path (binary not installed on this machine).
 - Default `--remote-debugging-port` 9222 is fixed → one session at a time.

@@ -1,0 +1,51 @@
+export interface CDPMessage {
+    id?: number;
+    method?: string;
+    params?: any;
+    result?: any;
+    sessionId?: string;
+    error?: {
+        code: number;
+        message: string;
+        data?: any;
+    };
+}
+export declare const DEFAULT_REQUEST_TIMEOUT_MS = 60000;
+/**
+ * Chrome DevTools Protocol client.
+ *
+ * Connects to the browser-level endpoint (from /json/version) and drives one page
+ * through a flattened target session: `attachToPage` sets `sessionId`, after which
+ * every `send` is routed to that page. Browser-level commands (Target.*) are sent
+ * with `{ browserLevel: true }`.
+ */
+export declare class CDPClient {
+    private wsUrl;
+    private defaultTimeoutMs;
+    private ws;
+    private messageId;
+    private pendingRequests;
+    private eventHandlers;
+    sessionId: string | null;
+    constructor(wsUrl: string, defaultTimeoutMs?: number);
+    static discoverWebSocketUrl(port: number): Promise<string>;
+    connect(timeoutMs?: number): Promise<void>;
+    /**
+     * Attach to an existing page target (creating one if none exists) using a
+     * flattened session, so Page/Runtime/DOM/Network commands work.
+     */
+    attachToPage(): Promise<string>;
+    send(method: string, params?: Record<string, any>, options?: {
+        timeoutMs?: number;
+        browserLevel?: boolean;
+    }): Promise<any>;
+    on(event: string, callback: (params: any) => void): void;
+    off(event: string, callback: (params: any) => void): void;
+    /** Resolve with the params of the next matching event, or reject after timeoutMs. */
+    waitForEvent(event: string, predicate?: (params: any) => boolean, timeoutMs?: number): {
+        promise: Promise<any>;
+        cancel: () => void;
+    };
+    private rejectAll;
+    close(): void;
+}

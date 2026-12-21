@@ -617,11 +617,20 @@ export class BrowserEngine {
   async getSnapshot(): Promise<{ title: string; url: string; content: string }> {
     const script = `
       (() => {
-        return {
-          title: document.title,
-          url: window.location.href,
-          content: document.body ? document.body.innerText : ""
-        };
+        // Hide the numbered badges from \`elements\` while reading the text, so their numbers
+        // don't end up in the content; innerText skips display:none elements.
+        const badges = Array.from(document.querySelectorAll('.btool-badge'));
+        const saved = badges.map((b) => b.style.display);
+        badges.forEach((b) => { b.style.display = 'none'; });
+        try {
+          return {
+            title: document.title,
+            url: window.location.href,
+            content: document.body ? document.body.innerText : ""
+          };
+        } finally {
+          badges.forEach((b, i) => { b.style.display = saved[i]; });
+        }
       })()
     `;
     return await this.evaluate(script);
