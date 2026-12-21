@@ -12,6 +12,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Install dependencies
         run: npm ci
 
@@ -24,6 +28,12 @@ jobs:
         run: |
           git add --intent-to-add -- dist/
           git diff --exit-code HEAD -- dist/
+
+      - name: Type-check tests
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm test
 
       - name: Smoke-test the CLI
         run: node dist/index.js --help

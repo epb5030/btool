@@ -21,6 +21,20 @@ export interface DaemonResponse {
 export class DaemonServer {
   private engine = new BrowserEngine();
   private server: net.Server | null = null;
+  private stopping = false;
+
+  /** Stop listening and remove the socket file; already-open connections can still be answered. */
+  private releaseSocket(): void {
+    if (this.server) {
+      this.server.close();
+      this.server = null;
+    }
+    try {
+      fs.unlinkSync(SOCKET_PATH);
+    } catch {
+      // already gone
+    }
+  }
 
   async start(): Promise<void> {
     if (fs.existsSync(SOCKET_PATH)) {
@@ -43,11 +57,20 @@ export class DaemonServer {
           if (!line.trim()) continue;
           try {
             const req: DaemonRequest = JSON.parse(line);
-            const res = await this.handleRequest(req);
-            socket.write(JSON.stringify(res) + '\n');
-            if (req.action === 'stop') {
-              setTimeout(() => this.shutdown(), 200);
+            if (this.stopping && req.action !== 'stop') {
+              socket.write(JSON.stringify({ success: false, error: 'Daemon is shutting down; run the command again' }) + '\n');
+              continue;
             }
+            if (req.action === 'stop') {
+              // Stop taking new work *before* answering, so a `start` issued right after
+              // `stop` finds no socket and spawns a fresh daemon instead of reaching this one.
+              this.stopping = true;
+              this.releaseSocket();
+            }
+            const res = await this.handleRequest(req);
+            socket.write(JSON.stringify(res) + '\n', () => {
+              if (req.action === 'stop') void this.shutdown();
+            });
           } catch (err: any) {
             socket.write(JSON.stringify({ success: false, error: err.message }) + '\n');
           }
@@ -66,9 +89,10 @@ export class DaemonServer {
     try {
       switch (req.action) {
         case 'start': {
-          const { browser = 'zen', headless = true, profile, port = 9222 } = req.payload || {};
-          await this.engine.launch({ browser, headless, profile, port });
-          return { success: true, data: { browser, message: `Launched ${browser}` } };
+          const { browser = 'zen', headless = true, profile, port = 9222, restart = false } = req.payload || {};
+          const restarted = restart && this.engine.isActive;
+          await this.engine.launch({ browser, headless, profile, port, restart });
+          return { success: true, data: { browser, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser}` } };
         }
         case 'navigate': {
           await this.engine.navigate(req.payload.url);
@@ -79,12 +103,13 @@ export class DaemonServer {
           return { success: true, data: result };
         }
         case 'click': {
-          await this.engine.click(req.payload.selector);
-          return { success: true, data: { clicked: req.payload.selector } };
+          const waitForMs = Number(req.payload.waitForMs) || 0;
+          await this.engine.click(req.payload.selector, waitForMs);
+          return { success: true, data: { clicked: req.payload.selector, waitForMs } };
         }
         case 'fill': {
-          await this.engine.fill(req.payload.selector, req.payload.value);
-          return { success: true, data: { filled: req.payload.selector } };
+          const result = await this.engine.fill(req.payload.selector, req.payload.value);
+          return { success: true, data: { filled: req.payload.selector, ...result } };
         }
         case 'snapshot': {
           const data = await this.engine.getSnapshot();
@@ -119,7 +144,8 @@ export class DaemonServer {
           return { success: true, data: events };
         }
         case 'exec': {
-          const res = await ShellRunner.run(req.payload.command, req.payload.cwd);
+          const { command, cwd, timeoutMs } = req.payload || {};
+          const res = await ShellRunner.run(command, { cwd, timeoutMs });
           return { success: true, data: res };
         }
         case 'status': {
@@ -145,19 +171,15 @@ export class DaemonServer {
     }
   }
 
-  async shutdown(): Promise<void> {
+  /** Close the browser and remove the socket, without exiting. */
+  async cleanup(): Promise<void> {
+    this.stopping = true;
+    this.releaseSocket();
     await this.engine.close();
-    if (this.server) {
-      this.server.close();
-      this.server = null;
-    }
-    if (fs.existsSync(SOCKET_PATH)) {
-      try {
-        fs.unlinkSync(SOCKET_PATH);
-      } catch {
-        // ignore
-      }
-    }
+  }
+
+  async shutdown(): Promise<void> {
+    await this.cleanup();
     process.exit(0);
   }
 }

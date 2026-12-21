@@ -1,10 +1,9 @@
 import { spawn } from 'node:child_process';
-import * as fs from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { DaemonClient } from '../daemon/client.js';
+import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
-import { ProfileManager } from '../engine/profile.js';
+import { installShutdownHandlers } from '../engine/lifecycle.js';
+import { sweepStaleDirs } from '../engine/sweep.js';
 export async function handleCLI(args) {
     const command = args[0];
     if (!command || command === '--help' || command === '-h') {
@@ -14,6 +13,8 @@ export async function handleCLI(args) {
     // Internal daemon runner
     if (command === '__daemon__') {
         const server = new DaemonServer();
+        // Close the browser on SIGTERM/SIGINT/SIGHUP or a crash. No stdin watch: the daemon's stdin is /dev/null.
+        installShutdownHandlers({ cleanup: () => server.cleanup() });
         await server.start();
         return;
     }
@@ -23,9 +24,14 @@ export async function handleCLI(args) {
             let headless = true;
             let profile;
             let port = 9222;
+            let restart = false;
             for (let i = 1; i < args.length; i++) {
                 if (args[i] === '--browser' && args[i + 1]) {
                     browser = args[++i];
+                    if (!BROWSERS.includes(browser)) {
+                        console.error(`✗ Error: unknown browser '${browser}'. Use one of: ${BROWSERS.join(', ')}`);
+                        process.exit(1);
+                    }
                 }
                 else if (args[i] === '--headful') {
                     headless = false;
@@ -37,12 +43,15 @@ export async function handleCLI(args) {
                     profile = args[++i];
                 }
                 else if (args[i] === '--port' && args[i + 1]) {
-                    port = parseInt(args[++i], 10);
+                    port = parsePort(args[++i]);
+                }
+                else if (args[i] === '--restart') {
+                    restart = true;
                 }
             }
             if (!DaemonClient.isRunning()) {
                 // A live daemon may still be using an old profile.
-                await sweepTmpDir();
+                await sweepStaleDirs({ log: (msg) => console.log(msg) });
                 // Spawn background daemon process
                 const binPath = process.argv[1];
                 const child = spawn(process.execPath, [binPath, '__daemon__'], {
@@ -58,10 +67,10 @@ export async function handleCLI(args) {
             }
             const res = await DaemonClient.send({
                 action: 'start',
-                payload: { browser, headless, profile, port }
+                payload: { browser, headless, profile, port, restart }
             });
             if (res.success) {
-                console.log(`✓ Started session with ${browser} (headless: ${headless})`);
+                console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless})`);
             }
             else {
                 console.error(`✗ Error: ${res.error}`);
@@ -232,14 +241,15 @@ export async function handleCLI(args) {
             let waitForMs = 0;
             for (let i = 2; i < args.length; i++) {
                 if ((args[i] === '--wait-for' || args[i] === '-w') && args[i + 1]) {
-                    waitForMs = parseInt(args[++i], 10);
+                    waitForMs = parseMs(args[++i], '--wait-for');
                 }
             }
             if (!selector) {
                 console.error('Usage: btool click <selector> [--wait-for <ms>]');
                 process.exit(1);
             }
-            const res = await DaemonClient.send({ action: 'click', payload: { selector, waitForMs } });
+            // The daemon answers only after the post-click wait, so give the request that long on top.
+            const res = await DaemonClient.send({ action: 'click', payload: { selector, waitForMs } }, DEFAULT_DAEMON_TIMEOUT_MS + waitForMs);
             if (res.success) {
                 console.log(`✓ Clicked element: ${selector}`);
             }
@@ -261,7 +271,7 @@ export async function handleCLI(args) {
                 console.error('Usage: btool wait <selector> [--timeout <ms>]');
                 process.exit(1);
             }
-            const res = await DaemonClient.send({ action: 'wait-for', payload: { selector, timeout: timeoutMs } });
+            const res = await DaemonClient.send({ action: 'wait-for', payload: { selector, timeout: timeoutMs } }, timeoutMs + 30000);
             if (res.success) {
                 console.log(`✓ Element found: ${selector}`);
             }
@@ -280,7 +290,8 @@ export async function handleCLI(args) {
             }
             const res = await DaemonClient.send({ action: 'fill', payload: { selector, value } });
             if (res.success) {
-                console.log(`✓ Filled ${selector}`);
+                const kind = res.data?.kind ? ` (${res.data.kind})` : '';
+                console.log(`✓ Filled ${selector}${kind}`);
             }
             else {
                 console.error(`✗ Error: ${res.error}`);
@@ -305,12 +316,32 @@ export async function handleCLI(args) {
             break;
         }
         case 'exec': {
-            const commandStr = args.slice(1).join(' ');
+            // Options are only recognised before the command, so the command's own flags pass through.
+            // Use `--` to end options explicitly.
+            let timeoutMs;
+            let cwd = process.cwd(); // run where the user is, not where the daemon was started
+            let i = 1;
+            for (; i < args.length; i++) {
+                if ((args[i] === '--timeout' || args[i] === '-t') && args[i + 1]) {
+                    timeoutMs = parseMs(args[++i], '--timeout');
+                }
+                else if (args[i] === '--cwd' && args[i + 1]) {
+                    cwd = path.resolve(args[++i]);
+                }
+                else if (args[i] === '--') {
+                    i++;
+                    break;
+                }
+                else {
+                    break;
+                }
+            }
+            const commandStr = args.slice(i).join(' ');
             if (!commandStr) {
-                console.error('Usage: btool exec <command>');
+                console.error('Usage: btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>');
                 process.exit(1);
             }
-            const res = await DaemonClient.send({ action: 'exec', payload: { command: commandStr } });
+            const res = await DaemonClient.send({ action: 'exec', payload: { command: commandStr, cwd, timeoutMs } }, timeoutMs ? timeoutMs + DEFAULT_DAEMON_TIMEOUT_MS : 0);
             if (res.success) {
                 if (res.data.stdout)
                     console.log(res.data.stdout);
@@ -358,35 +389,22 @@ export async function handleCLI(args) {
             process.exit(1);
     }
 }
-async function sweepTmpDir() {
-    const tmpDirs = new Set([tmpdir(), '/tmp', '/home/buchhalt/.hermes/cache/scratch'].map((dir) => path.resolve(dir)));
-    for (const dir of tmpDirs) {
-        let entries;
-        try {
-            entries = await fs.readdir(dir);
-        }
-        catch {
-            // Missing or inaccessible scan roots are nonfatal.
-            continue;
-        }
-        for (const entry of entries) {
-            if (!entry.startsWith('btool-'))
-                continue;
-            const fullPath = path.join(dir, entry);
-            try {
-                const stats = await fs.stat(fullPath);
-                if (stats.isDirectory() && Date.now() - stats.mtimeMs > 86400000) {
-                    if (await ProfileManager.hasLiveOwner(fullPath))
-                        continue;
-                    await fs.rm(fullPath, { recursive: true });
-                    console.log(`🧹 Removed stale daemon directory: ${fullPath}`);
-                }
-            }
-            catch {
-                // One entry may disappear or be inaccessible; keep scanning.
-            }
-        }
+const BROWSERS = ['zen', 'firefox', 'brave'];
+function parsePort(value) {
+    const n = Number(value);
+    if (!/^\d+$/.test(value) || n < 1 || n > 65535) {
+        console.error(`✗ Error: --port expects a number from 1 to 65535, got '${value}'`);
+        process.exit(1);
     }
+    return n;
+}
+function parseMs(value, flag) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || !/^\d+$/.test(value)) {
+        console.error(`✗ Error: ${flag} expects a whole number of milliseconds, got '${value}'`);
+        process.exit(1);
+    }
+    return n;
 }
 function printHelp() {
     console.log(`
@@ -394,7 +412,7 @@ btool - Cross-browser CLI & MCP Automation Tool
 Targeting Zen Browser, Firefox, and Brave with CLI Execution
 
 USAGE:
-  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>]
+  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>] [--restart]
   btool navigate <url>
   btool snapshot
   btool elements
@@ -406,10 +424,13 @@ USAGE:
   btool wait <selector|id> [--timeout <ms>]
   btool fill <selector|id> <value>
   btool eval <expression>
-  btool exec <command>
+  btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>
   btool status
   btool stop
   btool --mcp
+
+ENVIRONMENT:
+  BTOOL_SWEEP_DIRS   Extra directories (separated like PATH) to clean of stale btool-* dirs on start
 
 EXAMPLES:
   btool start --browser zen
@@ -418,6 +439,7 @@ EXAMPLES:
   btool snapshot
   btool eval "document.title"
   btool exec "curl -s https://httpbin.org/ip"
+  btool exec --timeout 5000 -- make test
   btool click "button.submit" --wait-for 2000
   btool wait "[data-btool-id=\"1\"]" --timeout 10000
   btool stop

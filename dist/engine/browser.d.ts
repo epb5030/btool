@@ -1,0 +1,116 @@
+/** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
+export declare function describeBiDiException(details: any): string;
+export declare function describeCDPException(details: any): string;
+export type BrowserType = 'zen' | 'firefox' | 'brave';
+export interface LaunchOptions {
+    browser: BrowserType;
+    headless?: boolean;
+    profile?: string;
+    port?: number;
+    /** Close an already-running browser first instead of refusing to start. */
+    restart?: boolean;
+}
+/** Thrown when launch() is called while a browser is already running (or starting). */
+export declare class BrowserAlreadyRunningError extends Error {
+    readonly browser: BrowserType | null;
+    constructor(browser: BrowserType | null);
+}
+export declare class BrowserEngine {
+    private process;
+    private bidi;
+    private cdp;
+    private currentContextId;
+    private tempProfileDir;
+    private resolvedProfile;
+    activeBrowser: BrowserType | null;
+    consoleLogs: Array<{
+        level: string;
+        text: string;
+        timestamp: number;
+    }>;
+    networkEvents: Array<{
+        method: string;
+        url: string;
+        status?: number;
+        timestamp: number;
+    }>;
+    static readonly BINARY_CANDIDATES: Record<BrowserType, string[]>;
+    static findBinary(type: BrowserType): string;
+    private launching;
+    /** True while a browser is running or being started. */
+    get isActive(): boolean;
+    launch(options: LaunchOptions): Promise<void>;
+    private doLaunch;
+    private connectProtocol;
+    private waitForPort;
+    /**
+     * Add a scheme only when the URL has none, so about:, data:, file: and chrome: URLs
+     * pass through. "host:port" is not a scheme; localhost defaults to http.
+     */
+    static normalizeUrl(url: string): string;
+    navigate(url: string): Promise<void>;
+    /**
+     * Page.navigate returns once navigation starts, so wait for *this* navigation's load event,
+     * like BiDi's wait: 'complete'. Page.loadEventFired carries no loaderId, so a load left over
+     * from an earlier navigation could end the wait early; Page.lifecycleEvent can be matched to
+     * the loaderId Page.navigate returns. Events may arrive before that reply, so they are buffered.
+     */
+    private navigateCdp;
+    evaluate(expression: string, options?: {
+        timeoutMs?: number;
+    }): Promise<any>;
+    click(target: string, waitForMs?: number): Promise<void>;
+    waitForSelector(selector: string, timeoutMs?: number): Promise<void>;
+    /**
+     * Set the value of an input, textarea, select, checkbox/radio or contenteditable element
+     * the way a user would, so framework-controlled fields (React, Vue, ...) see the change:
+     *
+     * - text-like inputs and textareas go through the *native* value setter, which updates the
+     *   value tracker React uses to detect changes, then fire `input` and `change`;
+     * - selects pick the option by value, falling back to its visible label;
+     * - checkboxes/radios take true/false (also on/off, yes/no, 1/0) and are toggled with a click;
+     * - contenteditable elements are replaced with `insertText`, which fires beforeinput/input.
+     *
+     * Throws if the element is missing, disabled, read-only, or did not accept the value
+     * (e.g. "abc" in a number input).
+     */
+    fill(target: string, value: string): Promise<{
+        kind: string;
+        value: string | boolean;
+    }>;
+    tagElements(): Promise<Array<{
+        id: number;
+        type: string;
+        text: string;
+        href?: string;
+    }>>;
+    getSnapshot(): Promise<{
+        title: string;
+        url: string;
+        content: string;
+    }>;
+    captureScreenshot(outputPath?: string): Promise<{
+        path: string;
+        base64: string;
+    }>;
+    getCookies(): Promise<any[]>;
+    saveCookies(filePath: string): Promise<string>;
+    loadCookies(filePath: string): Promise<number>;
+    getLogs(clear?: boolean): Array<{
+        level: string;
+        text: string;
+        timestamp: number;
+    }>;
+    getNetwork(clear?: boolean): Array<{
+        method: string;
+        url: string;
+        status?: number;
+        timestamp: number;
+    }>;
+    /**
+     * SIGTERM the browser's process group and wait for it to exit (SIGKILL after a grace
+     * period), so the temp profile isn't deleted while the browser is still writing to it.
+     */
+    private static terminate;
+    close(): Promise<void>;
+}

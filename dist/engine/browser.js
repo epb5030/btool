@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { BiDiClient } from '../protocols/bidi/client.js';
@@ -33,6 +34,56 @@ function deserializeBiDiValue(remoteValue) {
     }
     return remoteValue;
 }
+/** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
+export function describeBiDiException(details) {
+    const exc = details?.exception;
+    if (exc && exc.type === 'error' && details?.text)
+        return details.text;
+    if (details?.text)
+        return details.text;
+    const value = deserializeBiDiValue(exc);
+    return typeof value === 'string' ? value : JSON.stringify(value ?? details ?? 'Unknown error');
+}
+export function describeCDPException(details) {
+    const exc = details?.exception;
+    if (exc?.description)
+        return exc.description.split('\n')[0];
+    if (exc && 'value' in exc)
+        return typeof exc.value === 'string' ? exc.value : JSON.stringify(exc.value);
+    return details?.text || 'Unknown error';
+}
+function isExecutable(file) {
+    try {
+        if (!statSync(file).isFile())
+            return false;
+        accessSync(file, fsConstants.X_OK);
+        return true;
+    }
+    catch {
+        return false;
+    }
+}
+/** Resolve a bare command name against PATH, like `which`. */
+function resolveOnPath(name) {
+    for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+        if (!dir)
+            continue;
+        const full = path.join(dir, name);
+        if (isExecutable(full))
+            return full;
+    }
+    return null;
+}
+/** Thrown when launch() is called while a browser is already running (or starting). */
+export class BrowserAlreadyRunningError extends Error {
+    browser;
+    constructor(browser) {
+        super(`A ${browser ?? 'browser'} session is already running. Stop it first, or start again with restart ` +
+            `(CLI: btool start --restart; MCP: browser_start with restart: true).`);
+        this.browser = browser;
+        this.name = 'BrowserAlreadyRunningError';
+    }
+}
 export class BrowserEngine {
     process = null;
     bidi = null;
@@ -43,33 +94,54 @@ export class BrowserEngine {
     activeBrowser = null;
     consoleLogs = [];
     networkEvents = [];
-    findBinary(type) {
-        const candidates = {
-            zen: ['/usr/bin/zen-browser', '/usr/bin/zen', 'zen-browser', 'zen', '/opt/zen-browser/zen'],
-            firefox: ['/usr/bin/firefox', 'firefox'],
-            brave: ['/usr/bin/brave-browser', '/usr/bin/brave', 'brave-browser', 'brave', '/opt/brave.com/brave/brave-browser']
-        };
-        for (const bin of candidates[type]) {
-            try {
-                // Quick check
-                if (bin.startsWith('/')) {
-                    if (require('node:fs').existsSync(bin))
-                        return bin;
-                }
-                else {
-                    return bin; // Rely on PATH resolution
-                }
-            }
-            catch {
-                // Continue
-            }
+    static BINARY_CANDIDATES = {
+        zen: ['/usr/bin/zen-browser', '/usr/bin/zen', 'zen-browser', 'zen', '/opt/zen-browser/zen', '/opt/zen/zen'],
+        firefox: ['/usr/bin/firefox', 'firefox'],
+        brave: ['/usr/bin/brave-browser', '/usr/bin/brave', 'brave-browser', 'brave', '/opt/brave.com/brave/brave-browser']
+    };
+    static findBinary(type) {
+        const candidates = BrowserEngine.BINARY_CANDIDATES[type];
+        if (!candidates) {
+            throw new Error(`Unknown browser '${type}'. Use one of: ${Object.keys(BrowserEngine.BINARY_CANDIDATES).join(', ')}`);
         }
-        return candidates[type][0];
+        for (const bin of candidates) {
+            const resolved = path.isAbsolute(bin) ? (isExecutable(bin) ? bin : null) : resolveOnPath(bin);
+            if (resolved)
+                return resolved;
+        }
+        throw new Error(`Could not find a ${type} executable. Looked for: ${candidates.join(', ')}`);
+    }
+    launching = false;
+    /** True while a browser is running or being started. */
+    get isActive() {
+        return this.launching || this.process !== null || this.bidi !== null || this.cdp !== null;
     }
     async launch(options) {
+        // Checked before the try below: a refused second start must not close the running browser.
+        if (this.isActive) {
+            if (!options.restart || this.launching)
+                throw new BrowserAlreadyRunningError(this.activeBrowser);
+            await this.close();
+        }
+        this.launching = true;
+        this.consoleLogs = [];
+        this.networkEvents = [];
+        try {
+            await this.doLaunch(options);
+        }
+        catch (err) {
+            // Never leave a half-started browser or its temp profile behind.
+            await this.close();
+            throw err;
+        }
+        finally {
+            this.launching = false;
+        }
+    }
+    async doLaunch(options) {
         const { browser, headless = false, profile, port = 9222 } = options;
+        const binary = BrowserEngine.findBinary(browser);
         this.activeBrowser = browser;
-        const binary = this.findBinary(browser);
         this.resolvedProfile = await ProfileManager.resolveProfile(browser, profile);
         const profileDir = this.resolvedProfile.path;
         const args = [];
@@ -86,16 +158,44 @@ export class BrowserEngine {
             if (headless)
                 args.push('--headless=new');
             args.push(`--user-data-dir=${profileDir}`);
+            if (this.resolvedProfile.profileDirectory) {
+                args.push(`--profile-directory=${this.resolvedProfile.profileDirectory}`);
+            }
             args.push(`--remote-debugging-port=${port}`);
             args.push('--no-first-run', '--no-default-browser-check');
         }
-        this.process = spawn(binary, args, {
-            stdio: ['ignore', 'pipe', 'pipe'],
+        const child = spawn(binary, args, {
+            stdio: ['ignore', 'ignore', 'pipe'],
             detached: true
         });
-        this.process.stderr?.on('data', (d) => {
-            // debug logs if needed
+        this.process = child;
+        // Keep the tail of stderr so launch failures can say why.
+        let stderrTail = '';
+        child.stderr?.on('data', (d) => {
+            stderrTail = (stderrTail + d.toString()).slice(-4096);
         });
+        // Reject as soon as the browser fails to spawn or exits during startup,
+        // instead of waiting out the port timeout (or crashing on an unhandled 'error').
+        const startupWatch = {};
+        const startupFailure = new Promise((_, reject) => {
+            const describe = (what) => {
+                const tail = stderrTail.trim().split('\n').slice(-10).join('\n');
+                return new Error(`${browser} ${what}${tail ? `. Browser output:\n${tail}` : ''}`);
+            };
+            child.once('error', (err) => reject(describe(`failed to start (${binary}): ${err.message}`)));
+            const exitHandler = (code, signal) => reject(describe(`exited during startup (${signal ? `signal ${signal}` : `exit code ${code}`})`));
+            child.once('exit', exitHandler);
+            startupWatch.stop = () => child.off('exit', exitHandler);
+        });
+        startupFailure.catch(() => { }); // handled via Promise.race below
+        try {
+            await Promise.race([this.connectProtocol(browser, port), startupFailure]);
+        }
+        finally {
+            startupWatch.stop?.();
+        }
+    }
+    async connectProtocol(browser, port) {
         await this.waitForPort(port, 15000);
         if (browser === 'firefox' || browser === 'zen') {
             const bidiUrl = `ws://127.0.0.1:${port}/session`;
@@ -141,7 +241,11 @@ export class BrowserEngine {
             const wsUrl = await CDPClient.discoverWebSocketUrl(port);
             this.cdp = new CDPClient(wsUrl);
             await this.cdp.connect();
+            // The /json/version endpoint is browser-level; Page/Runtime/DOM only exist on a page session.
+            await this.cdp.attachToPage();
             await this.cdp.send('Page.enable');
+            // Needed for Page.lifecycleEvent, which navigate() uses to wait for the right load.
+            await this.cdp.send('Page.setLifecycleEventsEnabled', { enabled: true });
             await this.cdp.send('Runtime.enable');
             await this.cdp.send('DOM.enable');
             await this.cdp.send('Network.enable');
@@ -169,7 +273,11 @@ export class BrowserEngine {
     }
     async waitForPort(port, timeoutMs) {
         const start = Date.now();
+        const child = this.process;
         while (Date.now() - start < timeoutMs) {
+            // Stop polling once the launch was aborted (browser exited or close() was called).
+            if (!this.process || this.process !== child)
+                throw new Error('Browser launch aborted');
             try {
                 const net = await import('node:net');
                 const socket = new net.Socket();
@@ -191,8 +299,20 @@ export class BrowserEngine {
         }
         throw new Error(`Timed out waiting for browser remote debugging port ${port}`);
     }
+    /**
+     * Add a scheme only when the URL has none, so about:, data:, file: and chrome: URLs
+     * pass through. "host:port" is not a scheme; localhost defaults to http.
+     */
+    static normalizeUrl(url) {
+        const trimmed = url.trim();
+        if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(trimmed))
+            return trimmed;
+        if (/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(trimmed))
+            return `http://${trimmed}`;
+        return `https://${trimmed}`;
+    }
     async navigate(url) {
-        const formattedUrl = url.startsWith('http://') || url.startsWith('https://') ? url : `https://${url}`;
+        const formattedUrl = BrowserEngine.normalizeUrl(url);
         if (this.bidi && this.currentContextId) {
             await this.bidi.send('browsingContext.navigate', {
                 context: this.currentContextId,
@@ -201,19 +321,63 @@ export class BrowserEngine {
             });
         }
         else if (this.cdp) {
-            await this.cdp.send('Page.navigate', { url: formattedUrl });
+            await this.navigateCdp(this.cdp, formattedUrl);
         }
         else {
             throw new Error('No active browser connection');
         }
     }
-    async evaluate(expression) {
+    /**
+     * Page.navigate returns once navigation starts, so wait for *this* navigation's load event,
+     * like BiDi's wait: 'complete'. Page.loadEventFired carries no loaderId, so a load left over
+     * from an earlier navigation could end the wait early; Page.lifecycleEvent can be matched to
+     * the loaderId Page.navigate returns. Events may arrive before that reply, so they are buffered.
+     */
+    async navigateCdp(cdp, url, timeoutMs = 60000) {
+        const loaded = new Set();
+        let loaderId = null;
+        let onLoaded = () => { };
+        const lifecycle = (p) => {
+            if (p?.name !== 'load')
+                return;
+            loaded.add(p.loaderId);
+            if (p.loaderId === loaderId)
+                onLoaded();
+        };
+        cdp.on('Page.lifecycleEvent', lifecycle);
+        try {
+            const res = await cdp.send('Page.navigate', { url });
+            if (res?.errorText)
+                throw new Error(`Navigation to ${url} failed: ${res.errorText}`);
+            // Same-document navigation (e.g. #hash change): no new load event will fire.
+            if (!res?.loaderId)
+                return;
+            loaderId = res.loaderId;
+            if (loaded.has(res.loaderId))
+                return;
+            await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${url} to load`)), timeoutMs);
+                onLoaded = () => {
+                    clearTimeout(timer);
+                    resolve();
+                };
+            });
+        }
+        finally {
+            cdp.off('Page.lifecycleEvent', lifecycle);
+        }
+    }
+    async evaluate(expression, options = {}) {
         if (this.bidi && this.currentContextId) {
             const result = await this.bidi.send('script.evaluate', {
                 expression,
                 target: { context: this.currentContextId },
                 awaitPromise: true
-            });
+            }, { timeoutMs: options.timeoutMs });
+            // A thrown exception is a *successful* BiDi response with type 'exception'.
+            if (result?.type === 'exception') {
+                throw new Error(`Page script error: ${describeBiDiException(result.exceptionDetails)}`);
+            }
             return deserializeBiDiValue(result?.result);
         }
         else if (this.cdp) {
@@ -221,7 +385,11 @@ export class BrowserEngine {
                 expression,
                 returnByValue: true,
                 awaitPromise: true
-            });
+            }, { timeoutMs: options.timeoutMs });
+            // CDP likewise reports page exceptions in exceptionDetails, not as a protocol error.
+            if (result?.exceptionDetails) {
+                throw new Error(`Page script error: ${describeCDPException(result.exceptionDetails)}`);
+            }
             return result?.result?.value;
         }
         else {
@@ -269,29 +437,104 @@ export class BrowserEngine {
         });
       })()
     `;
-        const result = await this.evaluate(script);
+        // Allow the in-page timeout to fire before the protocol request times out.
+        const result = await this.evaluate(script, { timeoutMs: timeoutMs + 10000 });
         if (!result || !result.found) {
             throw new Error(`Timeout waiting for selector: ${selector}`);
         }
     }
+    /**
+     * Set the value of an input, textarea, select, checkbox/radio or contenteditable element
+     * the way a user would, so framework-controlled fields (React, Vue, ...) see the change:
+     *
+     * - text-like inputs and textareas go through the *native* value setter, which updates the
+     *   value tracker React uses to detect changes, then fire `input` and `change`;
+     * - selects pick the option by value, falling back to its visible label;
+     * - checkboxes/radios take true/false (also on/off, yes/no, 1/0) and are toggled with a click;
+     * - contenteditable elements are replaced with `insertText`, which fires beforeinput/input.
+     *
+     * Throws if the element is missing, disabled, read-only, or did not accept the value
+     * (e.g. "abc" in a number input).
+     */
     async fill(target, value) {
         const isId = /^\d+$/.test(target.trim());
         const selector = isId ? `[data-btool-id="${target.trim()}"]` : target;
         const script = `
       (() => {
-        const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) throw new Error("Element not found: " + ${JSON.stringify(selector)});
+        const selector = ${JSON.stringify(selector)};
+        const value = ${JSON.stringify(value)};
+        const el = document.querySelector(selector);
+        if (!el) throw new Error("Element not found: " + selector);
         el.scrollIntoView({ block: 'center', inline: 'center' });
-        if ('value' in el) {
-          el.value = ${JSON.stringify(value)};
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-          return true;
+
+        if (el.disabled) throw new Error("Element is disabled: " + selector);
+        const fire = (type, init) => el.dispatchEvent(
+          type === 'input' ? new InputEvent('input', { bubbles: true, ...init }) : new Event(type, { bubbles: true })
+        );
+        const nativeSetter = (proto, prop) => Object.getOwnPropertyDescriptor(proto, prop).set;
+
+        if (el instanceof HTMLSelectElement) {
+          const opts = Array.from(el.options);
+          const opt = opts.find(o => o.value === value) || opts.find(o => o.label.trim() === value.trim());
+          if (!opt) throw new Error("No option with value or label " + JSON.stringify(value) + " in " + selector +
+            ". Options: " + opts.map(o => JSON.stringify(o.value)).join(', '));
+          el.focus();
+          nativeSetter(HTMLSelectElement.prototype, 'value').call(el, opt.value);
+          fire('input');
+          fire('change');
+          return { kind: 'select', value: opt.value };
         }
-        throw new Error("Element is not an input or textarea");
+
+        if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+          const v = value.trim().toLowerCase();
+          let want;
+          if (['true', 'on', 'yes', '1', 'checked'].includes(v)) want = true;
+          else if (['false', 'off', 'no', '0', 'unchecked', ''].includes(v)) want = false;
+          else throw new Error("Use true or false to fill the " + el.type + " " + selector);
+          if (el.type === 'radio' && !want && el.checked) throw new Error("A radio button can't be unchecked; fill another one in its group");
+          // A real click, so React/Vue handlers and the browser's own toggle logic both run.
+          if (el.checked !== want) el.click();
+          if (el.checked !== want) throw new Error("The page did not let " + selector + " change to " + want);
+          return { kind: el.type, value: el.checked };
+        }
+
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          if (el.readOnly) throw new Error("Element is read-only: " + selector);
+          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          el.focus();
+          nativeSetter(proto, 'value').call(el, value);
+          fire('input', { inputType: 'insertText', data: value });
+          fire('change');
+          if (el.value !== value) {
+            throw new Error("The " + (el.type || 'input') + " " + selector + " did not accept " + JSON.stringify(value) +
+              " (its value is now " + JSON.stringify(el.value) + ")");
+          }
+          return { kind: el instanceof HTMLTextAreaElement ? 'textarea' : 'input[' + el.type + ']', value: el.value };
+        }
+
+        if (el.isContentEditable) {
+          el.focus();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          // insertText replaces the selection and fires beforeinput/input like typing.
+          const inserted = value === ''
+            ? document.execCommand('delete', false)
+            : document.execCommand('insertText', false, value);
+          if (!inserted || el.textContent !== value) {
+            el.textContent = value;
+            fire('input', { inputType: 'insertText', data: value });
+          }
+          return { kind: 'contenteditable', value: el.textContent };
+        }
+
+        throw new Error("Element can't be filled: " + selector + " is a <" + el.tagName.toLowerCase() +
+          ">, not an input, textarea, select or contenteditable element");
       })()
     `;
-        await this.evaluate(script);
+        return await this.evaluate(script);
     }
     async tagElements() {
         const script = `
@@ -358,11 +601,20 @@ export class BrowserEngine {
     async getSnapshot() {
         const script = `
       (() => {
-        return {
-          title: document.title,
-          url: window.location.href,
-          content: document.body ? document.body.innerText : ""
-        };
+        // Hide the numbered badges from \`elements\` while reading the text, so their numbers
+        // don't end up in the content; innerText skips display:none elements.
+        const badges = Array.from(document.querySelectorAll('.btool-badge'));
+        const saved = badges.map((b) => b.style.display);
+        badges.forEach((b) => { b.style.display = 'none'; });
+        try {
+          return {
+            title: document.title,
+            url: window.location.href,
+            content: document.body ? document.body.innerText : ""
+          };
+        } finally {
+          badges.forEach((b, i) => { b.style.display = saved[i]; });
+        }
       })()
     `;
         return await this.evaluate(script);
@@ -453,6 +705,39 @@ export class BrowserEngine {
             this.networkEvents = [];
         return copy;
     }
+    /**
+     * SIGTERM the browser's process group and wait for it to exit (SIGKILL after a grace
+     * period), so the temp profile isn't deleted while the browser is still writing to it.
+     */
+    static async terminate(child, graceMs = 5000) {
+        if (child.exitCode !== null || child.signalCode !== null || !child.pid)
+            return;
+        const exited = new Promise((resolve) => child.once('exit', () => resolve()));
+        const signal = (sig) => {
+            try {
+                process.kill(-child.pid, sig);
+            }
+            catch {
+                try {
+                    child.kill(sig);
+                }
+                catch {
+                    // already gone
+                }
+            }
+        };
+        signal('SIGTERM');
+        let timer;
+        const timedOut = await Promise.race([
+            exited.then(() => false),
+            new Promise((resolve) => { timer = setTimeout(() => resolve(true), graceMs); })
+        ]);
+        clearTimeout(timer);
+        if (timedOut) {
+            signal('SIGKILL');
+            await Promise.race([exited, new Promise((r) => setTimeout(r, 2000))]);
+        }
+    }
     async close() {
         if (this.bidi) {
             this.bidi.close();
@@ -462,24 +747,20 @@ export class BrowserEngine {
             this.cdp.close();
             this.cdp = null;
         }
-        if (this.process && this.process.pid) {
-            try {
-                process.kill(-this.process.pid, 'SIGTERM');
-            }
-            catch {
-                this.process.kill('SIGTERM');
-            }
+        if (this.process) {
+            await BrowserEngine.terminate(this.process);
             this.process = null;
         }
         if (this.resolvedProfile?.isEphemeral) {
             try {
-                await fs.rm(this.resolvedProfile.path, { recursive: true, force: true });
+                await fs.rm(this.resolvedProfile.path, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
             }
             catch {
                 // ignore cleanup error
             }
             this.resolvedProfile = null;
         }
+        this.currentContextId = null;
         this.activeBrowser = null;
     }
 }

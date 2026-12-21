@@ -1,29 +1,110 @@
-import { exec } from 'node:child_process';
-import { promisify } from 'node:util';
-
-const execAsync = promisify(exec);
+import { spawn } from 'node:child_process';
+import { statSync } from 'node:fs';
+import { constants as osConstants } from 'node:os';
 
 export interface ExecResult {
   stdout: string;
   stderr: string;
+  /** Always a number: the command's exit code, 124 on timeout, or 128 + signal number. */
   exitCode: number;
+  timedOut?: boolean;
+  signal?: string;
+  truncated?: boolean;
 }
 
+export interface ExecOptions {
+  cwd?: string;
+  /** Kill the command (and anything it started) after this many ms. 0 or undefined = no limit. */
+  timeoutMs?: number;
+  /** Per-stream output cap; extra output is dropped and `truncated` is set. */
+  maxBuffer?: number;
+}
+
+const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
+const TIMEOUT_EXIT_CODE = 124; // same as coreutils `timeout`
+
 export class ShellRunner {
-  static async run(command: string, cwd: string = process.cwd()): Promise<ExecResult> {
+  static async run(command: string, cwdOrOptions: string | ExecOptions = {}): Promise<ExecResult> {
+    const options: ExecOptions = typeof cwdOrOptions === 'string' ? { cwd: cwdOrOptions } : cwdOrOptions;
+    const cwd = options.cwd || process.cwd();
+    const maxBuffer = options.maxBuffer ?? DEFAULT_MAX_BUFFER;
+
+    let isDir = false;
     try {
-      const { stdout, stderr } = await execAsync(command, { cwd, maxBuffer: 10 * 1024 * 1024 });
-      return {
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
-        exitCode: 0
-      };
-    } catch (err: any) {
-      return {
-        stdout: (err.stdout || '').trim(),
-        stderr: (err.stderr || err.message || '').trim(),
-        exitCode: err.code ?? 1
-      };
+      isDir = statSync(cwd).isDirectory();
+    } catch {
+      // fall through
     }
+    if (!isDir) throw new Error(`Working directory does not exist: ${cwd}`);
+
+    return new Promise((resolve, reject) => {
+      // Own process group, so a timeout can kill pipelines and background children too.
+      const child = spawn('/bin/sh', ['-c', command], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+
+      const out: Buffer[] = [];
+      const err: Buffer[] = [];
+      const size = { out: 0, err: 0 };
+      let truncated = false;
+      const collect = (chunks: Buffer[], key: 'out' | 'err') => (d: Buffer) => {
+        const room = maxBuffer - size[key];
+        if (room <= 0) {
+          truncated = true;
+          return;
+        }
+        const piece = d.length > room ? d.subarray(0, room) : d;
+        if (piece.length < d.length) truncated = true;
+        chunks.push(piece);
+        size[key] += piece.length;
+      };
+      child.stdout.on('data', collect(out, 'out'));
+      child.stderr.on('data', collect(err, 'err'));
+
+      let timedOut = false;
+      const killGroup = (sig: NodeJS.Signals) => {
+        try {
+          process.kill(-child.pid!, sig);
+        } catch {
+          try {
+            child.kill(sig);
+          } catch {
+            // already gone
+          }
+        }
+      };
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
+      const timer = options.timeoutMs && options.timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            killGroup('SIGTERM');
+            killTimer = setTimeout(() => killGroup('SIGKILL'), 2000);
+          }, options.timeoutMs)
+        : undefined;
+
+      child.once('error', (e) => {
+        clearTimeout(timer);
+        clearTimeout(killTimer);
+        reject(e);
+      });
+
+      child.once('close', (code, signal) => {
+        clearTimeout(timer);
+        clearTimeout(killTimer);
+        let stderr = Buffer.concat(err).toString().trim();
+        let exitCode: number;
+        if (timedOut) {
+          exitCode = TIMEOUT_EXIT_CODE;
+          stderr = [stderr, `btool: command timed out after ${options.timeoutMs}ms and was killed`].filter(Boolean).join('\n');
+        } else if (signal) {
+          exitCode = 128 + ((osConstants.signals as Record<string, number>)[signal] ?? 0);
+        } else {
+          exitCode = code ?? 1;
+        }
+        const result: ExecResult = { stdout: Buffer.concat(out).toString().trim(), stderr, exitCode };
+        if (timedOut) result.timedOut = true;
+        if (signal && !timedOut) result.signal = signal;
+        if (truncated) result.truncated = true;
+        resolve(result);
+      });
+    });
   }
 }

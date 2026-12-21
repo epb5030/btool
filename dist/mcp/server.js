@@ -3,22 +3,28 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { BrowserEngine } from '../engine/browser.js';
 import { ShellRunner } from '../engine/shell.js';
+import { installShutdownHandlers } from '../engine/lifecycle.js';
 export async function runMCPServer() {
     const server = new McpServer({
         name: 'btool',
         version: '0.1.0'
     });
     const engine = new BrowserEngine();
+    // The browser runs detached, so it outlives this process unless we close it. An MCP client
+    // disconnects by closing our stdin; also cover signals and crashes.
+    const { shutdown } = installShutdownHandlers({ cleanup: () => engine.close(), watchStdin: true });
     server.tool('browser_start', 'Start a browser session (Zen Browser, Firefox, or Brave)', {
         browser: z.enum(['zen', 'firefox', 'brave']).default('zen').describe('Browser target to launch'),
         headless: z.boolean().default(true).describe('Whether to run headless'),
         profile: z.string().optional().describe('Path to specific browser profile directory'),
-        port: z.number().optional().default(9222).describe('Remote debugging port')
-    }, async ({ browser, headless, profile, port }) => {
+        port: z.number().optional().default(9222).describe('Remote debugging port'),
+        restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing')
+    }, async ({ browser, headless, profile, port, restart }) => {
         try {
-            await engine.launch({ browser: browser, headless, profile, port });
+            const restarted = restart && engine.isActive;
+            await engine.launch({ browser: browser, headless, profile, port, restart });
             return {
-                content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: true, browser, port, message: `Started ${browser} browser session on port ${port}` }, null, 2) }]
+                content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: true, browser, port, restarted, message: `${restarted ? 'Restarted' : 'Started'} ${browser} browser session on port ${port}` }, null, 2) }]
             };
         }
         catch (err) {
@@ -110,14 +116,14 @@ export async function runMCPServer() {
             };
         }
     });
-    server.tool('browser_fill', 'Fill text into an input matching numeric ID (e.g. "2") or CSS selector', {
+    server.tool('browser_fill', 'Set the value of an input, textarea, select, checkbox/radio or contenteditable element, matched by numeric ID (e.g. "2") or CSS selector. Works with React/Vue-controlled fields.', {
         target: z.string().describe('Numeric element ID from browser_elements or CSS selector'),
-        value: z.string().describe('Text value to enter')
+        value: z.string().describe('Text to enter; for a select, the option value or label; for a checkbox or radio, "true" or "false"')
     }, async ({ target, value }) => {
         try {
-            await engine.fill(target, value);
+            const result = await engine.fill(target, value);
             return {
-                content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: true, target, value, message: `Filled ${target}` }, null, 2) }]
+                content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: true, target, kind: result.kind, value: result.value, message: `Filled ${target}` }, null, 2) }]
             };
         }
         catch (err) {
@@ -150,15 +156,16 @@ export async function runMCPServer() {
     });
     server.tool('system_exec', 'Execute a CLI / shell command', {
         command: z.string().describe('Shell command to execute'),
-        cwd: z.string().optional().describe('Working directory for the command')
-    }, async ({ command, cwd }) => {
+        cwd: z.string().optional().describe('Working directory for the command (defaults to the MCP server\'s working directory)'),
+        timeoutMs: z.number().optional().describe('Kill the command after this many milliseconds (exit code 124)')
+    }, async ({ command, cwd, timeoutMs }) => {
         try {
-            const res = await ShellRunner.run(command, cwd);
+            const res = await ShellRunner.run(command, { cwd, timeoutMs });
             return {
                 content: [
                     {
                         type: 'text',
-                        text: JSON.stringify({ action: 'system_exec', success: true, exitCode: res.exitCode, stdout: res.stdout, stderr: res.stderr }, null, 2)
+                        text: JSON.stringify({ action: 'system_exec', success: true, exitCode: res.exitCode, timedOut: res.timedOut ?? false, truncated: res.truncated ?? false, stdout: res.stdout, stderr: res.stderr }, null, 2)
                     }
                 ]
             };
@@ -218,5 +225,6 @@ export async function runMCPServer() {
         }
     });
     const transport = new StdioServerTransport();
+    server.server.onclose = () => void shutdown('MCP connection closed');
     await server.connect(transport);
 }
