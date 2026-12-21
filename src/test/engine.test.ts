@@ -125,3 +125,71 @@ describe('launch failures', () => {
     }
   });
 });
+
+describe('CDP navigate', () => {
+  // A fake CDP client: Page.navigate replies after `replyDelayMs`; `emit` fires events.
+  function fakeCdp(navigateResult: any, replyDelayMs = 0) {
+    const handlers = new Map<string, Array<(p: any) => void>>();
+    return {
+      sent: [] as string[],
+      on(ev: string, fn: (p: any) => void) { handlers.set(ev, [...(handlers.get(ev) || []), fn]); },
+      off(ev: string, fn: (p: any) => void) { handlers.set(ev, (handlers.get(ev) || []).filter((f) => f !== fn)); },
+      emit(ev: string, p: any) { for (const fn of handlers.get(ev) || []) fn(p); },
+      listeners(ev: string) { return (handlers.get(ev) || []).length; },
+      async send(method: string) {
+        this.sent.push(method);
+        await new Promise((r) => setTimeout(r, replyDelayMs));
+        return navigateResult;
+      }
+    };
+  }
+
+  function engineWith(cdp: any): BrowserEngine {
+    const engine = new BrowserEngine();
+    (engine as any).cdp = cdp;
+    return engine;
+  }
+
+  test('a load event from an earlier navigation does not end the wait', async () => {
+    const cdp = fakeCdp({ frameId: 'f', loaderId: 'new' });
+    let done = false;
+    const nav = engineWith(cdp).navigate('https://example.com').then(() => { done = true; });
+    await new Promise((r) => setTimeout(r, 10));
+    cdp.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'old' });
+    cdp.emit('Page.lifecycleEvent', { name: 'DOMContentLoaded', loaderId: 'new' });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(done, false, 'must keep waiting for the load event of this navigation');
+    cdp.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'new' });
+    await nav;
+    assert.strictEqual(done, true);
+    assert.strictEqual(cdp.listeners('Page.lifecycleEvent'), 0, 'listener is removed');
+  });
+
+  test('a load that arrives before the Page.navigate reply still counts', async () => {
+    const cdp = fakeCdp({ frameId: 'f', loaderId: 'L1' }, 30);
+    const nav = engineWith(cdp).navigate('https://example.com');
+    await new Promise((r) => setTimeout(r, 5));
+    cdp.emit('Page.lifecycleEvent', { name: 'load', loaderId: 'L1' });
+    await nav; // would hang (then time out) if the early event were dropped
+  });
+
+  test('errorText rejects with the reason', async () => {
+    const cdp = fakeCdp({ frameId: 'f', loaderId: 'L1', errorText: 'net::ERR_NAME_NOT_RESOLVED' });
+    await assert.rejects(engineWith(cdp).navigate('nope.invalid'), /Navigation to https:\/\/nope\.invalid failed: net::ERR_NAME_NOT_RESOLVED/);
+    assert.strictEqual(cdp.listeners('Page.lifecycleEvent'), 0);
+  });
+
+  test('a same-document navigation (no loaderId) returns at once', async () => {
+    const cdp = fakeCdp({ frameId: 'f' });
+    await engineWith(cdp).navigate('https://example.com/#section');
+  });
+});
+
+describe('fill', () => {
+  test('returns what the page script reports and rejects page errors', async () => {
+    const ok = engineWithCDP({ result: { type: 'object', value: { kind: 'select', value: 'y' } } });
+    assert.deepStrictEqual(await ok.fill('#pick', 'Y'), { kind: 'select', value: 'y' });
+    const bad = engineWithCDP({ exceptionDetails: { exception: { description: 'Error: Element is read-only: #ro' } } });
+    await assert.rejects(bad.fill('#ro', 'x'), /Element is read-only: #ro/);
+  });
+});

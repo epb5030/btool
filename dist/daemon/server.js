@@ -93,8 +93,8 @@ export class DaemonServer {
                     return { success: true, data: { clicked: req.payload.selector, waitForMs } };
                 }
                 case 'fill': {
-                    await this.engine.fill(req.payload.selector, req.payload.value);
-                    return { success: true, data: { filled: req.payload.selector } };
+                    const result = await this.engine.fill(req.payload.selector, req.payload.value);
+                    return { success: true, data: { filled: req.payload.selector, ...result } };
                 }
                 case 'snapshot': {
                     const data = await this.engine.getSnapshot();

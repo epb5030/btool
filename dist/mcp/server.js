@@ -116,14 +116,14 @@ export async function runMCPServer() {
             };
         }
     });
-    server.tool('browser_fill', 'Fill text into an input matching numeric ID (e.g. "2") or CSS selector', {
+    server.tool('browser_fill', 'Set the value of an input, textarea, select, checkbox/radio or contenteditable element, matched by numeric ID (e.g. "2") or CSS selector. Works with React/Vue-controlled fields.', {
         target: z.string().describe('Numeric element ID from browser_elements or CSS selector'),
-        value: z.string().describe('Text value to enter')
+        value: z.string().describe('Text to enter; for a select, the option value or label; for a checkbox or radio, "true" or "false"')
     }, async ({ target, value }) => {
         try {
-            await engine.fill(target, value);
+            const result = await engine.fill(target, value);
             return {
-                content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: true, target, value, message: `Filled ${target}` }, null, 2) }]
+                content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: true, target, kind: result.kind, value: result.value, message: `Filled ${target}` }, null, 2) }]
             };
         }
         catch (err) {

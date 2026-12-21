@@ -288,7 +288,8 @@ export async function handleCLI(args) {
             }
             const res = await DaemonClient.send({ action: 'fill', payload: { selector, value } });
             if (res.success) {
-                console.log(`✓ Filled ${selector}`);
+                const kind = res.data?.kind ? ` (${res.data.kind})` : '';
+                console.log(`✓ Filled ${selector}${kind}`);
             }
             else {
                 console.error(`✗ Error: ${res.error}`);

@@ -263,6 +263,8 @@ export class BrowserEngine {
       // The /json/version endpoint is browser-level; Page/Runtime/DOM only exist on a page session.
       await this.cdp.attachToPage();
       await this.cdp.send('Page.enable');
+      // Needed for Page.lifecycleEvent, which navigate() uses to wait for the right load.
+      await this.cdp.send('Page.setLifecycleEventsEnabled', { enabled: true });
       await this.cdp.send('Runtime.enable');
       await this.cdp.send('DOM.enable');
       await this.cdp.send('Network.enable');
@@ -337,28 +339,44 @@ export class BrowserEngine {
         wait: 'complete'
       });
     } else if (this.cdp) {
-      // Page.navigate returns once navigation starts; wait for the load event like BiDi's wait: 'complete'.
-      const load = this.cdp.waitForEvent('Page.loadEventFired');
-      load.promise.catch(() => {});
-      let res: any;
-      try {
-        res = await this.cdp.send('Page.navigate', { url: formattedUrl });
-      } catch (err) {
-        load.cancel();
-        throw err;
-      }
-      if (res?.errorText) {
-        load.cancel();
-        throw new Error(`Navigation to ${formattedUrl} failed: ${res.errorText}`);
-      }
-      if (!res?.loaderId) {
-        // Same-document navigation (e.g. #hash change): no new load event will fire.
-        load.cancel();
-        return;
-      }
-      await load.promise;
+      await this.navigateCdp(this.cdp, formattedUrl);
     } else {
       throw new Error('No active browser connection');
+    }
+  }
+
+  /**
+   * Page.navigate returns once navigation starts, so wait for *this* navigation's load event,
+   * like BiDi's wait: 'complete'. Page.loadEventFired carries no loaderId, so a load left over
+   * from an earlier navigation could end the wait early; Page.lifecycleEvent can be matched to
+   * the loaderId Page.navigate returns. Events may arrive before that reply, so they are buffered.
+   */
+  private async navigateCdp(cdp: CDPClient, url: string, timeoutMs = 60000): Promise<void> {
+    const loaded = new Set<string>();
+    let loaderId: string | null = null;
+    let onLoaded: () => void = () => {};
+    const lifecycle = (p: any) => {
+      if (p?.name !== 'load') return;
+      loaded.add(p.loaderId);
+      if (p.loaderId === loaderId) onLoaded();
+    };
+    cdp.on('Page.lifecycleEvent', lifecycle);
+    try {
+      const res = await cdp.send('Page.navigate', { url });
+      if (res?.errorText) throw new Error(`Navigation to ${url} failed: ${res.errorText}`);
+      // Same-document navigation (e.g. #hash change): no new load event will fire.
+      if (!res?.loaderId) return;
+      loaderId = res.loaderId;
+      if (loaded.has(res.loaderId)) return;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`Timed out after ${timeoutMs}ms waiting for ${url} to load`)), timeoutMs);
+        onLoaded = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    } finally {
+      cdp.off('Page.lifecycleEvent', lifecycle);
     }
   }
 
@@ -439,24 +457,98 @@ export class BrowserEngine {
     }
   }
 
-  async fill(target: string, value: string): Promise<void> {
+  /**
+   * Set the value of an input, textarea, select, checkbox/radio or contenteditable element
+   * the way a user would, so framework-controlled fields (React, Vue, ...) see the change:
+   *
+   * - text-like inputs and textareas go through the *native* value setter, which updates the
+   *   value tracker React uses to detect changes, then fire `input` and `change`;
+   * - selects pick the option by value, falling back to its visible label;
+   * - checkboxes/radios take true/false (also on/off, yes/no, 1/0) and are toggled with a click;
+   * - contenteditable elements are replaced with `insertText`, which fires beforeinput/input.
+   *
+   * Throws if the element is missing, disabled, read-only, or did not accept the value
+   * (e.g. "abc" in a number input).
+   */
+  async fill(target: string, value: string): Promise<{ kind: string; value: string | boolean }> {
     const isId = /^\d+$/.test(target.trim());
     const selector = isId ? `[data-btool-id="${target.trim()}"]` : target;
     const script = `
       (() => {
-        const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) throw new Error("Element not found: " + ${JSON.stringify(selector)});
+        const selector = ${JSON.stringify(selector)};
+        const value = ${JSON.stringify(value)};
+        const el = document.querySelector(selector);
+        if (!el) throw new Error("Element not found: " + selector);
         el.scrollIntoView({ block: 'center', inline: 'center' });
-        if ('value' in el) {
-          el.value = ${JSON.stringify(value)};
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-          return true;
+
+        if (el.disabled) throw new Error("Element is disabled: " + selector);
+        const fire = (type, init) => el.dispatchEvent(
+          type === 'input' ? new InputEvent('input', { bubbles: true, ...init }) : new Event(type, { bubbles: true })
+        );
+        const nativeSetter = (proto, prop) => Object.getOwnPropertyDescriptor(proto, prop).set;
+
+        if (el instanceof HTMLSelectElement) {
+          const opts = Array.from(el.options);
+          const opt = opts.find(o => o.value === value) || opts.find(o => o.label.trim() === value.trim());
+          if (!opt) throw new Error("No option with value or label " + JSON.stringify(value) + " in " + selector +
+            ". Options: " + opts.map(o => JSON.stringify(o.value)).join(', '));
+          el.focus();
+          nativeSetter(HTMLSelectElement.prototype, 'value').call(el, opt.value);
+          fire('input');
+          fire('change');
+          return { kind: 'select', value: opt.value };
         }
-        throw new Error("Element is not an input or textarea");
+
+        if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+          const v = value.trim().toLowerCase();
+          let want;
+          if (['true', 'on', 'yes', '1', 'checked'].includes(v)) want = true;
+          else if (['false', 'off', 'no', '0', 'unchecked', ''].includes(v)) want = false;
+          else throw new Error("Use true or false to fill the " + el.type + " " + selector);
+          if (el.type === 'radio' && !want && el.checked) throw new Error("A radio button can't be unchecked; fill another one in its group");
+          // A real click, so React/Vue handlers and the browser's own toggle logic both run.
+          if (el.checked !== want) el.click();
+          if (el.checked !== want) throw new Error("The page did not let " + selector + " change to " + want);
+          return { kind: el.type, value: el.checked };
+        }
+
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          if (el.readOnly) throw new Error("Element is read-only: " + selector);
+          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          el.focus();
+          nativeSetter(proto, 'value').call(el, value);
+          fire('input', { inputType: 'insertText', data: value });
+          fire('change');
+          if (el.value !== value) {
+            throw new Error("The " + (el.type || 'input') + " " + selector + " did not accept " + JSON.stringify(value) +
+              " (its value is now " + JSON.stringify(el.value) + ")");
+          }
+          return { kind: el instanceof HTMLTextAreaElement ? 'textarea' : 'input[' + el.type + ']', value: el.value };
+        }
+
+        if (el.isContentEditable) {
+          el.focus();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+          // insertText replaces the selection and fires beforeinput/input like typing.
+          const inserted = value === ''
+            ? document.execCommand('delete', false)
+            : document.execCommand('insertText', false, value);
+          if (!inserted || el.textContent !== value) {
+            el.textContent = value;
+            fire('input', { inputType: 'insertText', data: value });
+          }
+          return { kind: 'contenteditable', value: el.textContent };
+        }
+
+        throw new Error("Element can't be filled: " + selector + " is a <" + el.tagName.toLowerCase() +
+          ">, not an input, textarea, select or contenteditable element");
       })()
     `;
-    await this.evaluate(script);
+    return await this.evaluate(script);
   }
 
   async tagElements(): Promise<Array<{ id: number; type: string; text: string; href?: string }>> {
