@@ -21,4 +21,6 @@ Full build history, architecture table, design decisions and known gaps: [docs/h
 
 - Unit tests: `npm run build && npm test` (they import the built `dist/`), and `npm run typecheck` for `src/` plus the tests; CI runs all three. They need no browser. Browser behaviour is still checked by the manual smoke tests in the handoff's *Verification* section; keep those green too.
 - Brave CDP is the least-tested path (binary not installed on this machine).
-- Default `--remote-debugging-port` 9222 is fixed → one session at a time.
+- The browser picks a free debugging port by default (an explicit `--port` that's taken is refused), so sessions on different `BTOOL_SOCKET`s can run side by side.
+- Real input, tabs, iframes/shadow DOM and the a11y snapshot were checked live on Chromium only; run the BiDi paths on a real Zen/Firefox before relying on them.
+- Daemon log: `~/.local/state/btool/daemon.log` (or `BTOOL_LOG`) — look there first when `start` fails.
