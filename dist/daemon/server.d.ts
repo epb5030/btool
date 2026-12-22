@@ -17,7 +17,8 @@ export interface DaemonServerOptions {
 }
 /**
  * An error message as the daemon log records it: its first line, with quoted text (which can be
- * a value typed into a field, page text or a script) replaced by "…", and capped in length.
+ * a value typed into a field, page text or a script) replaced by "…", URLs cut to their origin,
+ * and capped in length.
  */
 export declare function redactError(error: unknown): string;
 export declare class DaemonServer {

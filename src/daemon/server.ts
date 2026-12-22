@@ -27,14 +27,18 @@ export interface DaemonServerOptions {
 
 /**
  * An error message as the daemon log records it: its first line, with quoted text (which can be
- * a value typed into a field, page text or a script) replaced by "…", and capped in length.
+ * a value typed into a field, page text or a script) replaced by "…", URLs cut to their origin,
+ * and capped in length.
  */
 export function redactError(error: unknown): string {
   const line = String(error ?? '').split('\n')[0];
   const redacted = line
     .replace(/"(?:[^"\\]|\\.)*"/g, '"…"')
     .replace(/'(?:[^'\\]|\\.)*'/g, "'…'")
-    .replace(/`(?:[^`\\]|\\.)*`/g, '`…`');
+    .replace(/`(?:[^`\\]|\\.)*`/g, '`…`')
+    // A URL's path and query can carry tokens (e.g. "Navigation to <url> failed"): keep the origin only
+    // (no user:password@ either).
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/?#@]*@)?([^\s/?#@]+)\S*/gi, '$1$2/…');
   return redacted.length > 200 ? `${redacted.slice(0, 199)}…` : redacted;
 }
 
