@@ -37,6 +37,11 @@ export declare class Capture {
     getLogs(clear?: boolean): LogEntry[];
     /** Clearing drops finished requests; requests still in flight stay so their completion lands. */
     getNetwork(clear?: boolean): NetworkEvent[];
+    /**
+     * Stop waiting for the requests in flight (their tab is no longer listened to). They stay
+     * listed as pending but no longer count against network idle.
+     */
+    abandonInFlight(): void;
     /** Requests started and not yet finished or failed. */
     inFlight(): number;
     private addLog;

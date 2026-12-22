@@ -8,7 +8,7 @@ import { probeDaemon } from './client.js';
 export { socketPath };
 
 export interface DaemonRequest {
-  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for';
+  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for';
   payload?: any;
 }
 
@@ -146,6 +146,26 @@ export class DaemonServer {
           const { method, button, clickCount, force } = req.payload;
           await this.engine.click(req.payload.selector, waitForMs, { method, button, clickCount, force });
           return { success: true, data: { clicked: req.payload.selector, waitForMs, method: method ?? 'mouse' } };
+        }
+        case 'tabs': {
+          return { success: true, data: { tabs: await this.engine.listTabs(), followPopups: this.engine.followPopups } };
+        }
+        case 'tab': {
+          const { op, ref, url, follow } = req.payload || {};
+          switch (op) {
+            case 'switch':
+              if (ref === undefined) return { success: false, error: 'tab switch needs a tab number or id' };
+              return { success: true, data: { current: await this.engine.switchTab(ref) } };
+            case 'new':
+              return { success: true, data: { current: await this.engine.newTab(url) } };
+            case 'close':
+              return { success: true, data: await this.engine.closeTab(ref) };
+            case 'follow':
+              this.engine.followPopups = Boolean(follow);
+              return { success: true, data: { followPopups: this.engine.followPopups } };
+            default:
+              return { success: false, error: `Unknown tab operation '${op}'. Use switch, new, close or follow.` };
+          }
         }
         case 'hover': {
           await this.engine.hover(req.payload.selector, { force: req.payload.force });

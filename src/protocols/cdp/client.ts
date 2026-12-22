@@ -118,6 +118,9 @@ export class CDPClient {
     });
   }
 
+  /** The page target the client is attached to (see attachToPage / useSession). */
+  public targetId: string | null = null;
+
   /**
    * Attach to an existing page target (creating one if none exists) using a
    * flattened session, so Page/Runtime/DOM/Network commands work.
@@ -130,10 +133,22 @@ export class CDPClient {
       const created = await this.send('Target.createTarget', { url: 'about:blank' }, { browserLevel: true });
       targetId = created.targetId;
     }
+    const sessionId = await this.attachToTarget(targetId);
+    this.useSession(targetId, sessionId);
+    return sessionId;
+  }
+
+  /** Open a flattened session to a target without switching to it. */
+  async attachToTarget(targetId: string): Promise<string> {
     const { sessionId } = await this.send('Target.attachToTarget', { targetId, flatten: true }, { browserLevel: true });
     if (!sessionId) throw new Error(`Failed to attach to CDP page target ${targetId}`);
-    this.sessionId = sessionId;
     return sessionId;
+  }
+
+  /** Route commands, and page events, to this session from now on (switching tabs). */
+  useSession(targetId: string, sessionId: string): void {
+    this.targetId = targetId;
+    this.sessionId = sessionId;
   }
 
   async send(

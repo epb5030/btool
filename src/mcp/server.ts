@@ -131,6 +131,21 @@ export function createMcpServer(backend: Backend): McpServer {
   });
 
   register({
+    name: 'browser_tabs',
+    description: 'List tabs (and popups), or switch, open, close tabs. Every other tool acts on the current tab. follow: switch to popups automatically as they open.',
+    shape: {
+      action: z.enum(['list', 'switch', 'new', 'close', 'follow']).default('list'),
+      tab: z.union([z.number().int().min(1), z.string()]).optional().describe('Tab number from the list (1-based) or tab id, for switch and close (default: current tab)'),
+      url: z.string().optional().describe('URL to open, for new'),
+      follow: z.boolean().optional().describe('For follow: true to switch to popups as they open')
+    },
+    request: ({ action, tab, url, follow }) => action === 'list'
+      ? { action: 'tabs' }
+      : { action: 'tab', payload: { op: action, ref: tab, url, follow } },
+    result: (data) => data
+  });
+
+  register({
     name: 'browser_hover',
     description: 'Move the mouse over an element (shows hover menus and tooltips)',
     shape: {

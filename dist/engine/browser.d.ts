@@ -4,6 +4,16 @@ import { MouseButton } from './input.js';
 export declare function describeBiDiException(details: any): string;
 export declare function describeCDPException(details: any): string;
 export type BrowserType = 'zen' | 'firefox' | 'brave';
+export interface TabInfo {
+    /** 1-based, in the order the tabs opened. */
+    index: number;
+    id: string;
+    url: string;
+    title: string;
+    active: boolean;
+    /** The tab that opened this one (a popup). */
+    opener?: string;
+}
 export interface ClickOptions {
     /** mouse (default): real pointer events at the element's center. js: el.click(). */
     method?: 'mouse' | 'js';
@@ -91,6 +101,32 @@ export declare class BrowserEngine {
     static parseEndpoint(browser: BrowserType, line: string): string | null;
     static isPortOpen(port: number): Promise<boolean>;
     private connectProtocol;
+    /** Enable the domains btool uses on the CDP session commands currently go to. */
+    private enableCdpSession;
+    /** Tab ids (BiDi context ids / CDP target ids) in the order they opened. */
+    private tabOrder;
+    /** CDP sessions already attached and enabled, by target id. */
+    private cdpSessions;
+    /** Switch to popups (tabs opened by a page) as soon as they open. */
+    followPopups: boolean;
+    private get currentTabId();
+    private onTabOpened;
+    private onTabClosed;
+    /** The open tabs, in the order they opened, numbered from 1. */
+    listTabs(): Promise<TabInfo[]>;
+    /** Sort ids by when btool saw them open; ones it missed go last. */
+    private ordered;
+    /** A tab by number (1-based, as listed) or by id (or a unique prefix of one). */
+    resolveTab(ref: string | number): Promise<TabInfo>;
+    /** Make a tab the one every other command acts on. */
+    switchTab(ref: string | number): Promise<TabInfo>;
+    /** Open a new tab (and switch to it), optionally loading a URL. */
+    newTab(url?: string): Promise<TabInfo>;
+    /** Close a tab (default: the current one). Closing the current tab switches to a neighbour. */
+    closeTab(ref?: string | number): Promise<{
+        closed: string;
+        current: TabInfo;
+    }>;
     private waitForPort;
     /**
      * Add a scheme only when the URL has none, so about:, data:, file: and chrome: URLs
@@ -181,12 +217,19 @@ export declare class BrowserEngine {
         kind: string;
         value: string | boolean;
     }>;
+    /**
+     * Number the visible interactive elements (data-btool-id plus a badge) and list them.
+     * Reaches into open shadow roots and same-origin iframes; IDs are unique across all of them
+     * and work with click/fill/type. `where` says when an element is in an iframe or shadow tree.
+     */
     tagElements(): Promise<Array<{
         id: number;
         type: string;
         text: string;
         href?: string;
+        where?: string;
     }>>;
+    /** Title, URL and visible text, including the text of same-origin iframes. */
     getSnapshot(): Promise<{
         title: string;
         url: string;

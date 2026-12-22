@@ -261,6 +261,30 @@ export async function handleCLI(args: string[]): Promise<void> {
       break;
     }
 
+    case 'tabs': {
+      const res = await DaemonClient.send({ action: 'tabs' });
+      report(res, () => formatTabs(res.data.tabs) + (res.data.followPopups ? '\n(following popups)' : ''));
+      break;
+    }
+
+    case 'tab': {
+      const sub = args[1];
+      let payload: Record<string, unknown>;
+      if (sub === 'new') payload = { op: 'new', url: args[2] };
+      else if (sub === 'close') payload = { op: 'close', ref: args[2] };
+      else if (sub === 'follow' && (args[2] === 'on' || args[2] === 'off')) payload = { op: 'follow', follow: args[2] === 'on' };
+      else if (sub && sub !== 'follow') payload = { op: 'switch', ref: sub };
+      else usage('tab');
+      const res = await DaemonClient.send({ action: 'tab', payload: payload! });
+      report(res, () => {
+        if (payload.op === 'follow') return `✓ ${res.data.followPopups ? 'Following' : 'Not following'} popups`;
+        const cur = res.data.current;
+        const prefix = payload.op === 'close' ? `✓ Closed tab; now on` : payload.op === 'new' ? '✓ Opened' : '✓ Switched to';
+        return `${prefix} tab ${cur.index}: ${cur.title || '(untitled)'} — ${cur.url}`;
+      });
+      break;
+    }
+
     case 'hover': {
       const selector = args[1];
       if (!selector) usage('hover');
@@ -489,7 +513,12 @@ export async function handleCLI(args: string[]): Promise<void> {
 
 const BROWSERS = ['zen', 'firefox', 'brave'] as const;
 
+export function formatTabs(tabs: Array<{ index: number; id: string; url: string; title: string; active: boolean; opener?: string }>): string {
+  return tabs.map((t) => `${t.active ? '*' : ' '} [${t.index}] ${t.title || '(untitled)'} — ${t.url}${t.opener ? '  (popup)' : ''}`).join('\n');
+}
+
 const USAGE: Record<string, string> = {
+  tab: 'btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off',
   click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',
   hover: 'btool hover <selector|id> [--force]',
   type: 'btool type [<selector|id>] <text> [--clear] [--delay <ms>]',
@@ -573,6 +602,8 @@ USAGE:
   btool logs [--errors] [--clear]
   btool network [--failed] [--clear]
   btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
+  btool tabs
+  btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off
   btool hover <selector|id> [--force]
   btool type [<selector|id>] <text> [--clear] [--delay <ms>]
   btool press <key|chord> [--on <selector|id>]

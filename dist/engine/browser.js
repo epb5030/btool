@@ -7,6 +7,7 @@ import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
 import { Capture } from './capture.js';
+import { withDeepDom } from './dom.js';
 import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
 function deserializeBiDiValue(remoteValue) {
     if (!remoteValue || typeof remoteValue !== 'object')
@@ -272,11 +273,31 @@ export class BrowserEngine {
             await this.bidi.connect();
             // Create session
             await this.bidi.send('session.new', { capabilities: {} });
-            // Get initial browsing context
-            const tree = await this.bidi.send('browsingContext.getTree', {});
-            if (tree && tree.contexts && tree.contexts.length > 0) {
-                this.currentContextId = tree.contexts[0].context;
+            // Get initial browsing context (top-level contexts are the tabs)
+            const tree = await this.bidi.send('browsingContext.getTree', { maxDepth: 0 });
+            this.tabOrder = (tree?.contexts || []).map((c) => c.context);
+            if (this.tabOrder.length > 0) {
+                this.currentContextId = this.tabOrder[0];
             }
+            // Track tabs and popups as they open and close.
+            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed']) {
+                try {
+                    await this.bidi.send('session.subscribe', { events: [event] });
+                }
+                catch {
+                    // not supported by this browser build
+                }
+            }
+            this.bidi.on('browsingContext.contextCreated', (p) => {
+                if (p?.parent)
+                    return; // an iframe
+                this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
+            });
+            this.bidi.on('browsingContext.contextDestroyed', (p) => {
+                if (p?.parent)
+                    return;
+                this.onTabClosed(p.context);
+            });
             // Subscribe one event at a time: a build without one of them still gets the rest.
             for (const event of Capture.BIDI_EVENTS) {
                 try {
@@ -293,19 +314,201 @@ export class BrowserEngine {
             this.cdp = new CDPClient(wsUrl);
             await this.cdp.connect();
             // The /json/version endpoint is browser-level; Page/Runtime/DOM only exist on a page session.
-            await this.cdp.attachToPage();
-            await this.cdp.send('Page.enable');
-            // Needed for Page.lifecycleEvent, which navigate() uses to wait for the right load.
-            await this.cdp.send('Page.setLifecycleEventsEnabled', { enabled: true });
-            await this.cdp.send('Runtime.enable');
-            await this.cdp.send('DOM.enable');
-            await this.cdp.send('Network.enable');
-            // Log.entryAdded: the browser's own messages (CSP violations, failed loads, deprecations).
-            await this.cdp.send('Log.enable');
+            const firstSession = await this.cdp.attachToPage();
+            await this.enableCdpSession();
+            this.cdpSessions.set(this.cdp.targetId, firstSession);
             for (const event of Capture.CDP_EVENTS) {
                 this.cdp.on(event, (params) => this.capture.onCDP(event, params));
             }
+            // Track tabs and popups (browser-level events, so they arrive whichever tab is current).
+            const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
+            this.tabOrder = targetInfos.filter((t) => t.type === 'page').map((t) => t.targetId);
+            this.cdp.on('Target.targetCreated', (p) => {
+                if (p?.targetInfo?.type === 'page')
+                    this.onTabOpened(p.targetInfo.targetId, p.targetInfo.openerId ?? null);
+            });
+            this.cdp.on('Target.targetDestroyed', (p) => this.onTabClosed(p?.targetId));
+            await this.cdp.send('Target.setDiscoverTargets', { discover: true }, { browserLevel: true });
         }
+    }
+    /** Enable the domains btool uses on the CDP session commands currently go to. */
+    async enableCdpSession() {
+        const cdp = this.cdp;
+        await cdp.send('Page.enable');
+        // Needed for Page.lifecycleEvent, which navigate() uses to wait for the right load.
+        await cdp.send('Page.setLifecycleEventsEnabled', { enabled: true });
+        await cdp.send('Runtime.enable');
+        await cdp.send('DOM.enable');
+        await cdp.send('Network.enable');
+        // Log.entryAdded: the browser's own messages (CSP violations, failed loads, deprecations).
+        await cdp.send('Log.enable');
+    }
+    // ---- Tabs ----
+    /** Tab ids (BiDi context ids / CDP target ids) in the order they opened. */
+    tabOrder = [];
+    /** CDP sessions already attached and enabled, by target id. */
+    cdpSessions = new Map();
+    /** Switch to popups (tabs opened by a page) as soon as they open. */
+    followPopups = false;
+    get currentTabId() {
+        return this.bidi ? this.currentContextId : this.cdp?.targetId ?? null;
+    }
+    onTabOpened(id, opener) {
+        if (!id || this.tabOrder.includes(id))
+            return;
+        this.tabOrder.push(id);
+        if (this.followPopups && opener) {
+            this.switchTab(id).catch(() => {
+                // it may have closed already
+            });
+        }
+    }
+    onTabClosed(id) {
+        if (!id)
+            return;
+        this.tabOrder = this.tabOrder.filter((t) => t !== id);
+        this.cdpSessions.delete(id);
+        // If the current tab went away (a popup closed itself), carry on in the last one left.
+        if (id === this.currentTabId && this.tabOrder.length > 0) {
+            this.switchTab(this.tabOrder[this.tabOrder.length - 1]).catch(() => { });
+        }
+    }
+    /** The open tabs, in the order they opened, numbered from 1. */
+    async listTabs() {
+        if (this.bidi) {
+            const tree = await this.bidi.send('browsingContext.getTree', { maxDepth: 0 });
+            const contexts = tree?.contexts || [];
+            const ordered = this.ordered(contexts.map((c) => c.context));
+            const tabs = [];
+            for (const [i, id] of ordered.entries()) {
+                const c = contexts.find((x) => x.context === id);
+                let title = '';
+                try {
+                    const r = await this.bidi.send('script.evaluate', { expression: 'document.title', target: { context: id }, awaitPromise: false }, { timeoutMs: 3000 });
+                    title = r?.result?.value ?? '';
+                }
+                catch {
+                    // a tab still loading, or one we can't script
+                }
+                tabs.push({ index: i + 1, id, url: c?.url ?? '', title, active: id === this.currentContextId, ...(c?.originalOpener ? { opener: c.originalOpener } : {}) });
+            }
+            return tabs;
+        }
+        if (this.cdp) {
+            const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
+            const pages = targetInfos.filter((t) => t.type === 'page');
+            return this.ordered(pages.map((t) => t.targetId)).map((id, i) => {
+                const t = pages.find((x) => x.targetId === id);
+                return { index: i + 1, id, url: t.url, title: t.title, active: id === this.cdp.targetId, ...(t.openerId ? { opener: t.openerId } : {}) };
+            });
+        }
+        throw new Error('No active browser connection');
+    }
+    /** Sort ids by when btool saw them open; ones it missed go last. */
+    ordered(ids) {
+        for (const id of ids)
+            if (!this.tabOrder.includes(id))
+                this.tabOrder.push(id);
+        this.tabOrder = this.tabOrder.filter((id) => ids.includes(id));
+        return [...this.tabOrder];
+    }
+    /** A tab by number (1-based, as listed) or by id (or a unique prefix of one). */
+    async resolveTab(ref) {
+        const tabs = await this.listTabs();
+        const text = String(ref).trim();
+        if (/^\d+$/.test(text)) {
+            const tab = tabs[Number(text) - 1];
+            if (!tab)
+                throw new Error(`No tab ${text}: there ${tabs.length === 1 ? 'is 1 tab' : `are ${tabs.length} tabs`}`);
+            return tab;
+        }
+        const matches = tabs.filter((t) => t.id === text || t.id.startsWith(text));
+        if (matches.length !== 1)
+            throw new Error(matches.length ? `'${text}' matches several tabs` : `No tab with id '${text}'`);
+        return matches[0];
+    }
+    /** Make a tab the one every other command acts on. */
+    async switchTab(ref) {
+        const tab = typeof ref === 'string' && this.tabOrder.includes(ref) && !/^\d+$/.test(ref)
+            ? { index: this.tabOrder.indexOf(ref) + 1, id: ref, url: '', title: '', active: false }
+            : await this.resolveTab(ref);
+        if (this.bidi) {
+            this.currentContextId = tab.id;
+            try {
+                await this.bidi.send('browsingContext.activate', { context: tab.id });
+            }
+            catch {
+                // not supported by every build; headless doesn't need it
+            }
+        }
+        else if (this.cdp) {
+            if (this.cdp.targetId !== tab.id) {
+                let session = this.cdpSessions.get(tab.id);
+                if (!session) {
+                    session = await this.cdp.attachToTarget(tab.id);
+                    this.cdp.useSession(tab.id, session);
+                    await this.enableCdpSession();
+                    this.cdpSessions.set(tab.id, session);
+                }
+                else {
+                    this.cdp.useSession(tab.id, session);
+                }
+                // Requests the old tab still had in flight will never report back here.
+                this.capture.abandonInFlight();
+            }
+            try {
+                await this.cdp.send('Target.activateTarget', { targetId: tab.id }, { browserLevel: true });
+            }
+            catch {
+                // headless
+            }
+        }
+        else {
+            throw new Error('No active browser connection');
+        }
+        return (await this.listTabs()).find((t) => t.id === tab.id) ?? { ...tab, active: true };
+    }
+    /** Open a new tab (and switch to it), optionally loading a URL. */
+    async newTab(url) {
+        let id;
+        if (this.bidi) {
+            const res = await this.bidi.send('browsingContext.create', { type: 'tab' });
+            id = res.context;
+        }
+        else if (this.cdp) {
+            const res = await this.cdp.send('Target.createTarget', { url: 'about:blank' }, { browserLevel: true });
+            id = res.targetId;
+        }
+        else {
+            throw new Error('No active browser connection');
+        }
+        if (!this.tabOrder.includes(id))
+            this.tabOrder.push(id);
+        await this.switchTab(id);
+        if (url)
+            await this.navigate(url);
+        return this.resolveTab(id);
+    }
+    /** Close a tab (default: the current one). Closing the current tab switches to a neighbour. */
+    async closeTab(ref) {
+        const tabs = await this.listTabs();
+        const tab = ref === undefined ? tabs.find((t) => t.active) : await this.resolveTab(ref);
+        if (!tab)
+            throw new Error('No current tab');
+        if (tabs.length === 1)
+            throw new Error('That is the only tab; use stop to close the browser');
+        if (tab.active) {
+            const i = tabs.findIndex((t) => t.id === tab.id);
+            await this.switchTab((tabs[i - 1] ?? tabs[i + 1]).id);
+        }
+        if (this.bidi)
+            await this.bidi.send('browsingContext.close', { context: tab.id });
+        else
+            await this.cdp.send('Target.closeTarget', { targetId: tab.id }, { browserLevel: true });
+        this.tabOrder = this.tabOrder.filter((t) => t !== tab.id);
+        this.cdpSessions.delete(tab.id);
+        const current = (await this.listTabs()).find((t) => t.active);
+        return { closed: tab.id, current };
     }
     async waitForPort(port, timeoutMs) {
         const start = Date.now();
@@ -440,13 +643,13 @@ export class BrowserEngine {
     async click(target, waitForMs = 0, options = {}) {
         if (options.method === 'js') {
             const selector = toSelector(target);
-            await this.evaluate(`(() => {
-        const el = document.querySelector(${JSON.stringify(selector)});
+            await this.evaluate(withDeepDom(`
+        const el = __find(${JSON.stringify(selector)});
         if (!el) throw new Error("Element not found: " + ${JSON.stringify(selector)});
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         el.click();
         return true;
-      })()`);
+      `));
         }
         else {
             const { x, y } = await this.elementPoint(target, options.force);
@@ -499,10 +702,10 @@ export class BrowserEngine {
         }
         if (!target)
             return {};
-        const value = await this.evaluate(`(() => {
-      const el = document.querySelector(${JSON.stringify(toSelector(target))});
+        const value = await this.evaluate(withDeepDom(`
+      const el = __find(${JSON.stringify(toSelector(target))});
       return el ? ('value' in el ? String(el.value) : el.textContent) : undefined;
-    })()`);
+    `));
         return { value };
     }
     /** Press a key or chord ("Enter", "Escape", "Control+a", "Shift+Tab"), optionally on `target`. */
@@ -522,12 +725,12 @@ export class BrowserEngine {
         if (values.length === 0)
             throw new Error('Give at least one option value or label');
         const selector = toSelector(target);
-        return await this.evaluate(`(() => {
+        return await this.evaluate(withDeepDom(`
       const selector = ${JSON.stringify(selector)};
       const values = ${JSON.stringify(values)};
-      const el = document.querySelector(selector);
+      const el = __find(selector);
       if (!el) throw new Error("Element not found: " + selector);
-      if (!(el instanceof HTMLSelectElement)) throw new Error(selector + " is a <" + el.tagName.toLowerCase() + ">, not a <select>; use fill or type");
+      if (el.tagName !== 'SELECT') throw new Error(selector + " is a <" + el.tagName.toLowerCase() + ">, not a <select>; use fill or type");
       if (el.disabled) throw new Error("Element is disabled: " + selector);
       if (values.length > 1 && !el.multiple) throw new Error(selector + " allows only one option");
       const opts = Array.from(el.options);
@@ -541,10 +744,11 @@ export class BrowserEngine {
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       el.focus();
       for (const o of opts) o.selected = picked.includes(o);
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      const W = __win(el);
+      el.dispatchEvent(new W.Event('input', { bubbles: true }));
+      el.dispatchEvent(new W.Event('change', { bubbles: true }));
       return { selected: Array.from(el.selectedOptions).map((o) => o.value) };
-    })()`);
+    `));
     }
     /**
      * Scroll: an element into view (`target`), the page to the top or bottom (`to`), or by a
@@ -599,32 +803,26 @@ export class BrowserEngine {
      */
     async elementPoint(target, force = false, scroll = true) {
         const selector = toSelector(target);
-        const res = await this.evaluate(`(() => {
+        const res = await this.evaluate(withDeepDom(`
       const sel = ${JSON.stringify(selector)};
-      const el = document.querySelector(sel);
+      const el = __find(sel);
       if (!el) throw new Error("Element not found: " + sel);
       ${scroll ? "el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });" : ''}
-      const rects = el.getClientRects();
-      const box = rects.length ? rects[0] : el.getBoundingClientRect();
-      if (!box || box.width === 0 || box.height === 0) {
+      const box = __rect(el);
+      if (box.width === 0 || box.height === 0) {
         return { error: "Element " + sel + " has no size (hidden, or display: none)" };
       }
       const x = box.left + box.width / 2, y = box.top + box.height / 2;
       if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
         return { error: "Element " + sel + " is outside the viewport and could not be scrolled into view" };
       }
-      let hit = document.elementFromPoint(x, y);
-      while (hit && hit.shadowRoot) {
-        const inner = hit.shadowRoot.elementFromPoint(x, y);
-        if (!inner || inner === hit) break;
-        hit = inner;
-      }
+      const hit = __hit(x, y);
       const label = hit && hit.closest ? hit.closest('label') : null;
-      const ok = hit && (hit === el || el.contains(hit) || (label && label.control === el));
+      const ok = hit && (__contains(el, hit) || (label && label.control === el));
       const describe = (n) => n ? "<" + n.tagName.toLowerCase() + (n.id ? "#" + n.id : "") +
-        (typeof n.className === 'string' && n.className.trim() ? "." + n.className.trim().split(/\s+/).join(".") : "") + ">" : "nothing";
+        (typeof n.className === 'string' && n.className.trim() ? "." + n.className.trim().split(/\\s+/).join(".") : "") + ">" : "nothing";
       return { x, y, covered: ok ? null : describe(hit) };
-    })()`);
+    `));
         if (res?.error)
             throw new Error(`${res.error}. (The js click method, el.click(), works without a visible box.)`);
         if (res?.covered && !force) {
@@ -637,32 +835,33 @@ export class BrowserEngine {
     /** Focus a field for typing: caret at the end, or everything selected when `clear`. */
     async focusForTyping(target, clear) {
         const selector = toSelector(target);
-        await this.evaluate(`(() => {
+        await this.evaluate(withDeepDom(`
       const sel = ${JSON.stringify(selector)};
-      const el = document.querySelector(sel);
+      const el = __find(sel);
       if (!el) throw new Error("Element not found: " + sel);
       if (el.disabled) throw new Error("Element is disabled: " + sel);
       if (el.readOnly) throw new Error("Element is read-only: " + sel);
       el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
       el.focus();
-      const active = document.activeElement;
+      // In an iframe or shadow tree, activeElement is tracked per document / shadow root.
+      const active = el.getRootNode().activeElement;
       if (active !== el && !(el.contains && el.contains(active))) {
         throw new Error("Could not focus " + sel + " (a <" + el.tagName.toLowerCase() + "> is not focusable or editable)");
       }
       if ('value' in el && typeof el.value === 'string') {
         const end = el.value.length;
         // Some input types (email, number) have no selection API.
-        try { el.setSelectionRange(${clear ? '0' : 'end'}, end); } catch { if (${clear}) el.select && el.select(); }
+        try { el.setSelectionRange(${clear ? '0' : 'end'}, end); } catch (e) { if (${clear}) el.select && el.select(); }
       } else if (el.isContentEditable) {
-        const range = document.createRange();
+        const range = el.ownerDocument.createRange();
         range.selectNodeContents(el);
         ${clear ? '' : 'range.collapse(false);'}
-        const s = window.getSelection();
+        const s = __win(el).getSelection();
         s.removeAllRanges();
         s.addRange(range);
       }
       return true;
-    })()`);
+    `));
     }
     async dispatchCdp(calls) {
         if (!this.cdp)
@@ -762,12 +961,12 @@ export class BrowserEngine {
             return `(() => ({ met: !!document.body && document.body.innerText.includes(${JSON.stringify(c.text)}), url: location.href }))()`;
         }
         const sel = toSelector(kind === 'gone' ? c.gone : c.selector);
-        return `(() => {
+        return withDeepDom(`
       let el;
-      try { el = document.querySelector(${JSON.stringify(sel)}); }
+      try { el = __find(${JSON.stringify(sel)}); }
       catch (e) { return { invalid: "Invalid selector " + ${JSON.stringify(sel)} + ": " + e.message }; }
       return { met: ${kind === 'gone' ? '!el' : '!!el'}, url: location.href };
-    })()`;
+    `);
     }
     /**
      * Set the value of an input, textarea, select, checkbox/radio or contenteditable element
@@ -784,33 +983,34 @@ export class BrowserEngine {
      */
     async fill(target, value) {
         const selector = toSelector(target);
-        const script = `
-      (() => {
+        const script = withDeepDom(`
         const selector = ${JSON.stringify(selector)};
         const value = ${JSON.stringify(value)};
-        const el = document.querySelector(selector);
+        const el = __find(selector);
         if (!el) throw new Error("Element not found: " + selector);
         el.scrollIntoView({ block: 'center', inline: 'center' });
 
         if (el.disabled) throw new Error("Element is disabled: " + selector);
+        // Use the element's own window: in an iframe, its constructors and prototypes differ.
+        const W = __win(el);
         const fire = (type, init) => el.dispatchEvent(
-          type === 'input' ? new InputEvent('input', { bubbles: true, ...init }) : new Event(type, { bubbles: true })
+          type === 'input' ? new W.InputEvent('input', { bubbles: true, ...init }) : new W.Event(type, { bubbles: true })
         );
         const nativeSetter = (proto, prop) => Object.getOwnPropertyDescriptor(proto, prop).set;
 
-        if (el instanceof HTMLSelectElement) {
+        if (el instanceof W.HTMLSelectElement) {
           const opts = Array.from(el.options);
           const opt = opts.find(o => o.value === value) || opts.find(o => o.label.trim() === value.trim());
           if (!opt) throw new Error("No option with value or label " + JSON.stringify(value) + " in " + selector +
             ". Options: " + opts.map(o => JSON.stringify(o.value)).join(', '));
           el.focus();
-          nativeSetter(HTMLSelectElement.prototype, 'value').call(el, opt.value);
+          nativeSetter(W.HTMLSelectElement.prototype, 'value').call(el, opt.value);
           fire('input');
           fire('change');
           return { kind: 'select', value: opt.value };
         }
 
-        if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+        if (el instanceof W.HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
           const v = value.trim().toLowerCase();
           let want;
           if (['true', 'on', 'yes', '1', 'checked'].includes(v)) want = true;
@@ -823,9 +1023,9 @@ export class BrowserEngine {
           return { kind: el.type, value: el.checked };
         }
 
-        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        if (el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement) {
           if (el.readOnly) throw new Error("Element is read-only: " + selector);
-          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const proto = el instanceof W.HTMLTextAreaElement ? W.HTMLTextAreaElement.prototype : W.HTMLInputElement.prototype;
           el.focus();
           nativeSetter(proto, 'value').call(el, value);
           fire('input', { inputType: 'insertText', data: value });
@@ -834,20 +1034,20 @@ export class BrowserEngine {
             throw new Error("The " + (el.type || 'input') + " " + selector + " did not accept " + JSON.stringify(value) +
               " (its value is now " + JSON.stringify(el.value) + ")");
           }
-          return { kind: el instanceof HTMLTextAreaElement ? 'textarea' : 'input[' + el.type + ']', value: el.value };
+          return { kind: el instanceof W.HTMLTextAreaElement ? 'textarea' : 'input[' + el.type + ']', value: el.value };
         }
 
         if (el.isContentEditable) {
           el.focus();
-          const range = document.createRange();
+          const range = el.ownerDocument.createRange();
           range.selectNodeContents(el);
-          const sel = window.getSelection();
+          const sel = W.getSelection();
           sel.removeAllRanges();
           sel.addRange(range);
           // insertText replaces the selection and fires beforeinput/input like typing.
           const inserted = value === ''
-            ? document.execCommand('delete', false)
-            : document.execCommand('insertText', false, value);
+            ? el.ownerDocument.execCommand('delete', false)
+            : el.ownerDocument.execCommand('insertText', false, value);
           if (!inserted || el.textContent !== value) {
             el.textContent = value;
             fire('input', { inputType: 'insertText', data: value });
@@ -857,26 +1057,30 @@ export class BrowserEngine {
 
         throw new Error("Element can't be filled: " + selector + " is a <" + el.tagName.toLowerCase() +
           ">, not an input, textarea, select or contenteditable element");
-      })()
-    `;
+    `);
         return await this.evaluate(script);
     }
+    /**
+     * Number the visible interactive elements (data-btool-id plus a badge) and list them.
+     * Reaches into open shadow roots and same-origin iframes; IDs are unique across all of them
+     * and work with click/fill/type. `where` says when an element is in an iframe or shadow tree.
+     */
     async tagElements() {
-        const script = `
-      (() => {
-        document.querySelectorAll('.btool-badge').forEach(e => e.remove());
-        document.querySelectorAll('[data-btool-id]').forEach(e => e.removeAttribute('data-btool-id'));
+        const script = withDeepDom(`
+      __findAll('.btool-badge').forEach(e => e.remove());
+      __findAll('[data-btool-id]').forEach(e => e.removeAttribute('data-btool-id'));
 
-        const candidates = Array.from(document.querySelectorAll(
-          'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="menuitem"], [onclick], summary'
-        ));
+      const SELECTOR = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], ' +
+        '[role="menuitem"], [role="tab"], [role="switch"], [role="option"], [contenteditable=""], [contenteditable="true"], [onclick], summary';
+      const items = [];
+      let id = 1;
 
-        const items = [];
-        let id = 1;
-
-        for (const el of candidates) {
+      for (const root of __roots()) {
+        for (const el of root.querySelectorAll(SELECTOR)) {
+          if (el.type === 'hidden') continue;
+          const W = __win(el);
           const rect = el.getBoundingClientRect();
-          const style = window.getComputedStyle(el);
+          const style = W.getComputedStyle(el);
           if (rect.width === 0 || rect.height === 0 || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
             continue;
           }
@@ -886,62 +1090,59 @@ export class BrowserEngine {
           if (tag === 'a') type = 'link';
           else if (tag === 'input') type = 'input[' + (el.type || 'text') + ']';
           else if (tag === 'button' || el.getAttribute('role') === 'button') type = 'button';
+          else if (el.isContentEditable && tag !== 'textarea') type = 'contenteditable';
 
           let text = (el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
           if (text.length > 80) text = text.slice(0, 77) + '...';
 
           el.setAttribute('data-btool-id', String(id));
 
-          const badge = document.createElement('span');
+          // The badge goes in the element's own document, so it scrolls with it.
+          const doc = el.ownerDocument;
+          const badge = doc.createElement('span');
           badge.className = 'btool-badge';
           badge.textContent = String(id);
-          badge.style.position = 'absolute';
-          badge.style.left = (window.scrollX + rect.left) + 'px';
-          badge.style.top = (window.scrollY + rect.top) + 'px';
-          badge.style.backgroundColor = '#ff4757';
-          badge.style.color = '#ffffff';
-          badge.style.fontSize = '11px';
-          badge.style.fontWeight = 'bold';
-          badge.style.padding = '1px 4px';
-          badge.style.borderRadius = '3px';
-          badge.style.zIndex = '2147483647';
-          badge.style.pointerEvents = 'none';
-          document.body.appendChild(badge);
-
-          items.push({
-            id,
-            type,
-            text,
-            href: el.getAttribute('href') || undefined
+          Object.assign(badge.style, {
+            position: 'absolute', left: (W.scrollX + rect.left) + 'px', top: (W.scrollY + rect.top) + 'px',
+            backgroundColor: '#ff4757', color: '#ffffff', fontSize: '11px', fontWeight: 'bold',
+            padding: '1px 4px', borderRadius: '3px', zIndex: '2147483647', pointerEvents: 'none'
           });
+          (doc.body || doc.documentElement).appendChild(badge);
+
+          const item = { id, type, text, href: el.getAttribute('href') || undefined };
+          const where = __where(el);
+          if (where) item.where = where;
+          items.push(item);
           id++;
         }
+      }
 
-        return items;
-      })()
-    `;
+      return items;
+    `);
         const res = await this.evaluate(script);
         return Array.isArray(res) ? res : [];
     }
+    /** Title, URL and visible text, including the text of same-origin iframes. */
     async getSnapshot() {
-        const script = `
-      (() => {
-        // Hide the numbered badges from \`elements\` while reading the text, so their numbers
-        // don't end up in the content; innerText skips display:none elements.
-        const badges = Array.from(document.querySelectorAll('.btool-badge'));
-        const saved = badges.map((b) => b.style.display);
-        badges.forEach((b) => { b.style.display = 'none'; });
-        try {
-          return {
-            title: document.title,
-            url: window.location.href,
-            content: document.body ? document.body.innerText : ""
-          };
-        } finally {
-          badges.forEach((b, i) => { b.style.display = saved[i]; });
+        const script = withDeepDom(`
+      // Hide the numbered badges from \`elements\` while reading the text, so their numbers
+      // don't end up in the content; innerText skips display:none elements.
+      const badges = __findAll('.btool-badge');
+      const saved = badges.map((b) => b.style.display);
+      badges.forEach((b) => { b.style.display = 'none'; });
+      try {
+        let content = document.body ? document.body.innerText : "";
+        for (const root of __roots()) {
+          if (root === document || root.nodeType !== 9 || !root.body) continue;
+          const frame = root.defaultView && root.defaultView.frameElement;
+          const text = root.body.innerText.trim();
+          if (text) content += "\\n\\n--- iframe " + ((frame && (frame.getAttribute('src') || frame.name)) || root.URL) + " ---\\n" + text;
         }
-      })()
-    `;
+        return { title: document.title, url: window.location.href, content };
+      } finally {
+        badges.forEach((b, i) => { b.style.display = saved[i]; });
+      }
+    `);
         return await this.evaluate(script);
     }
     /**
@@ -954,15 +1155,16 @@ export class BrowserEngine {
         // In document (CSS pixel) coordinates.
         let clip = null;
         if (options.selector) {
-            clip = await this.evaluate(`(() => {
+            clip = await this.evaluate(withDeepDom(`
         const sel = ${JSON.stringify(toSelector(options.selector))};
-        const el = document.querySelector(sel);
+        const el = __find(sel);
         if (!el) throw new Error("Element not found: " + sel);
-        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         const r = el.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) throw new Error("Element has no size, so there is nothing to capture: " + sel);
-        return { x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height };
-      })()`);
+        const o = __offset(el);
+        return { x: r.left + o.x + window.scrollX, y: r.top + o.y + window.scrollY, width: r.width, height: r.height };
+      `));
         }
         else if (options.fullPage) {
             clip = await this.evaluate(`(() => {
@@ -1118,5 +1320,7 @@ export class BrowserEngine {
         this.currentContextId = null;
         this.activeBrowser = null;
         this.debugPort = null;
+        this.tabOrder = [];
+        this.cdpSessions.clear();
     }
 }

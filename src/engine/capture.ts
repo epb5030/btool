@@ -76,6 +76,15 @@ export class Capture {
     return copy;
   }
 
+  /**
+   * Stop waiting for the requests in flight (their tab is no longer listened to). They stay
+   * listed as pending but no longer count against network idle.
+   */
+  abandonInFlight(): void {
+    this.open.clear();
+    this.cdpStart.clear();
+  }
+
   /** Requests started and not yet finished or failed. */
   inFlight(): number {
     return this.open.size;
