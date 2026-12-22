@@ -1,0 +1,49 @@
+/**
+ * Console and network capture, fed with raw WebDriver BiDi or CDP events.
+ * Kept apart from BrowserEngine so it can be tested without a browser.
+ */
+export interface LogEntry {
+    level: string;
+    text: string;
+    timestamp: number;
+    /** console: console.* calls; exception: uncaught errors; browser: the browser's own messages (CSP, network, ...). */
+    type: 'console' | 'exception' | 'browser';
+    url?: string;
+}
+export interface NetworkEvent {
+    method: string;
+    url: string;
+    state: 'pending' | 'complete' | 'failed';
+    status?: number;
+    statusText?: string;
+    /** e.g. "net::ERR_NAME_NOT_RESOLVED" or "NS_ERROR_UNKNOWN_HOST" */
+    error?: string;
+    resourceType?: string;
+    /** Wall-clock start, ms since the epoch. */
+    timestamp: number;
+    durationMs?: number;
+}
+export declare const MAX_ENTRIES = 500;
+export declare class Capture {
+    private readonly now;
+    logs: LogEntry[];
+    network: NetworkEvent[];
+    /** In-flight requests by protocol request key. */
+    private open;
+    /** CDP monotonic timestamps (seconds) of request starts, for durations. */
+    private cdpStart;
+    constructor(now?: () => number);
+    reset(): void;
+    getLogs(clear?: boolean): LogEntry[];
+    /** Clearing drops finished requests; requests still in flight stay so their completion lands. */
+    getNetwork(clear?: boolean): NetworkEvent[];
+    private addLog;
+    private startRequest;
+    private finish;
+    static readonly BIDI_EVENTS: string[];
+    onBiDi(method: string, p: any): void;
+    static readonly CDP_EVENTS: string[];
+    /** CDP monotonic seconds -> wall-clock ms, anchored at the request's wallTime. */
+    private cdpEnd;
+    onCDP(method: string, p: any): void;
+}

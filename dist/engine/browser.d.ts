@@ -1,3 +1,4 @@
+import { Capture, LogEntry, NetworkEvent } from './capture.js';
 /** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
 export declare function describeBiDiException(details: any): string;
 export declare function describeCDPException(details: any): string;
@@ -39,17 +40,8 @@ export declare class BrowserEngine {
     activeBrowser: BrowserType | null;
     /** The remote debugging port in use, once connected. */
     debugPort: number | null;
-    consoleLogs: Array<{
-        level: string;
-        text: string;
-        timestamp: number;
-    }>;
-    networkEvents: Array<{
-        method: string;
-        url: string;
-        status?: number;
-        timestamp: number;
-    }>;
+    /** Console messages, uncaught exceptions and network requests of the current session. */
+    readonly capture: Capture;
     static readonly BINARY_CANDIDATES: Record<BrowserType, string[]>;
     static findBinary(type: BrowserType): string;
     private launching;
@@ -125,17 +117,8 @@ export declare class BrowserEngine {
     getCookies(): Promise<any[]>;
     saveCookies(filePath: string): Promise<string>;
     loadCookies(filePath: string): Promise<number>;
-    getLogs(clear?: boolean): Array<{
-        level: string;
-        text: string;
-        timestamp: number;
-    }>;
-    getNetwork(clear?: boolean): Array<{
-        method: string;
-        url: string;
-        status?: number;
-        timestamp: number;
-    }>;
+    getLogs(clear?: boolean): LogEntry[];
+    getNetwork(clear?: boolean): NetworkEvent[];
     /**
      * SIGTERM the browser's process group and wait for it to exit (SIGKILL after a grace
      * period), so the temp profile isn't deleted while the browser is still writing to it.

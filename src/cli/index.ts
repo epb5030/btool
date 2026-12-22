@@ -196,15 +196,18 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'logs': {
       const clear = args.includes('--clear');
+      const errorsOnly = args.includes('--errors');
       const res = await DaemonClient.send({ action: 'logs', payload: { clear } });
       if (res.success) {
-        const logs = res.data as Array<{ level: string; text: string; timestamp: number }>;
+        let logs = res.data as Array<{ level: string; text: string; timestamp: number; type?: string; url?: string }>;
+        if (errorsOnly) logs = logs.filter((l) => l.level === 'error' || l.type === 'exception');
         if (logs.length === 0) {
-          console.log('No console logs recorded.');
+          console.log(errorsOnly ? 'No errors recorded.' : 'No console logs recorded.');
         } else {
           for (const log of logs) {
             const time = new Date(log.timestamp).toISOString().split('T')[1].replace('Z', '');
-            console.log(`[${time}] [${log.level.toUpperCase()}] ${log.text}`);
+            const kind = log.type && log.type !== 'console' ? ` (${log.type})` : '';
+            console.log(`[${time}] [${log.level.toUpperCase()}]${kind} ${log.text}`);
           }
         }
       } else {
@@ -216,16 +219,15 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'network': {
       const clear = args.includes('--clear');
+      const failedOnly = args.includes('--failed');
       const res = await DaemonClient.send({ action: 'network', payload: { clear } });
       if (res.success) {
-        const events = res.data as Array<{ method: string; url: string; status?: number; timestamp: number }>;
+        let events = res.data as Array<{ method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }>;
+        if (failedOnly) events = events.filter((e) => e.state === 'failed' || (e.status ?? 0) >= 400);
         if (events.length === 0) {
-          console.log('No network events recorded.');
+          console.log(failedOnly ? 'No failed requests recorded.' : 'No network events recorded.');
         } else {
-          for (const ev of events) {
-            const statusStr = ev.status ? `[${ev.status}]` : '[PENDING]';
-            console.log(`${statusStr} ${ev.method} ${ev.url}`);
-          }
+          for (const ev of events) console.log(formatNetworkEvent(ev));
         }
       } else {
         console.error(`✗ Error: ${res.error}`);
@@ -399,6 +401,16 @@ export async function handleCLI(args: string[]): Promise<void> {
 
 const BROWSERS = ['zen', 'firefox', 'brave'] as const;
 
+export function formatNetworkEvent(ev: { method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }): string {
+  const tag = ev.state === 'failed'
+    ? `[FAILED ${ev.error ?? ''}]`.replace(' ]', ']')
+    : ev.state === 'pending' || ev.status === undefined
+      ? '[PENDING]'
+      : `[${ev.status}]`;
+  const time = ev.durationMs !== undefined && ev.state !== 'pending' ? ` (${ev.durationMs}ms)` : '';
+  return `${tag} ${ev.method} ${ev.url}${time}`;
+}
+
 /** For status/stop when no daemon answers; removes a stale socket so the next start is clean. */
 function describeNotRunning(state: 'unresponsive' | 'stale' | 'absent'): string {
   const socket = socketPath();
@@ -446,8 +458,8 @@ USAGE:
   btool elements
   btool screenshot [-o <path>] [--full-page | --selector <selector|id>]
   btool cookies [get | save <path> | load <path>]
-  btool logs [--clear]
-  btool network [--clear]
+  btool logs [--errors] [--clear]
+  btool network [--failed] [--clear]
   btool click <selector|id> [--wait-for <ms>]
   btool wait <selector|id> [--timeout <ms>]
   btool fill <selector|id> <value>

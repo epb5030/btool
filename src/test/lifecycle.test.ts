@@ -58,11 +58,12 @@ describe('second launch', () => {
 
   test('a new launch starts with empty logs and network events', async () => {
     const engine = new BrowserEngine();
-    engine.consoleLogs.push({ level: 'info', text: 'old', timestamp: 0 });
-    engine.networkEvents.push({ method: 'GET', url: 'old', timestamp: 0 });
+    engine.capture.onCDP('Runtime.consoleAPICalled', { type: 'log', args: [{ value: 'old' }] });
+    engine.capture.onCDP('Network.requestWillBeSent', { requestId: '1', request: { method: 'GET', url: 'old' } });
+    assert.strictEqual(engine.getLogs().length, 1);
     (engine as any).doLaunch = async () => {};
     await engine.launch({ browser: 'brave' });
-    assert.deepStrictEqual([engine.consoleLogs, engine.networkEvents], [[], []]);
+    assert.deepStrictEqual([engine.getLogs(), engine.getNetwork()], [[], []]);
   });
 });
 

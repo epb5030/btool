@@ -142,17 +142,31 @@ export function createMcpServer(backend) {
     });
     register({
         name: 'browser_get_logs',
-        description: 'Get recent console logs and errors from the browser',
-        shape: { clear: z.boolean().default(false).describe('Whether to clear logs after fetching') },
+        description: 'Get recent console messages, uncaught exceptions (type "exception") and browser messages (type "browser")',
+        shape: {
+            clear: z.boolean().default(false).describe('Whether to clear logs after fetching'),
+            errorsOnly: z.boolean().optional().default(false).describe('Only errors and uncaught exceptions')
+        },
         request: ({ clear }) => ({ action: 'logs', payload: { clear } }),
-        result: (data) => ({ logs: data, count: Array.isArray(data) ? data.length : 0 })
+        result: (data, { errorsOnly }) => {
+            const all = Array.isArray(data) ? data : [];
+            const logs = errorsOnly ? all.filter((l) => l.level === 'error' || l.type === 'exception') : all;
+            return { logs, count: logs.length };
+        }
     });
     register({
         name: 'browser_get_network',
-        description: 'Get recent network requests and HTTP responses from the browser',
-        shape: { clear: z.boolean().default(false).describe('Whether to clear network events after fetching') },
+        description: 'Get recent network requests: method, URL, state (pending/complete/failed), status, error and duration',
+        shape: {
+            clear: z.boolean().default(false).describe('Whether to clear finished requests after fetching'),
+            failedOnly: z.boolean().optional().default(false).describe('Only failed requests and HTTP 4xx/5xx responses')
+        },
         request: ({ clear }) => ({ action: 'network', payload: { clear } }),
-        result: (data) => ({ events: data, count: Array.isArray(data) ? data.length : 0 })
+        result: (data, { failedOnly }) => {
+            const all = Array.isArray(data) ? data : [];
+            const events = failedOnly ? all.filter((e) => e.state === 'failed' || (e.status ?? 0) >= 400) : all;
+            return { events, count: events.length };
+        }
     });
     register({
         name: 'browser_cookies_get',

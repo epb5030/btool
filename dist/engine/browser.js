@@ -6,6 +6,7 @@ import * as os from 'node:os';
 import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
+import { Capture } from './capture.js';
 function deserializeBiDiValue(remoteValue) {
     if (!remoteValue || typeof remoteValue !== 'object')
         return remoteValue;
@@ -105,8 +106,8 @@ export class BrowserEngine {
     activeBrowser = null;
     /** The remote debugging port in use, once connected. */
     debugPort = null;
-    consoleLogs = [];
-    networkEvents = [];
+    /** Console messages, uncaught exceptions and network requests of the current session. */
+    capture = new Capture();
     static BINARY_CANDIDATES = {
         zen: ['/usr/bin/zen-browser', '/usr/bin/zen', 'zen-browser', 'zen', '/opt/zen-browser/zen', '/opt/zen/zen'],
         firefox: ['/usr/bin/firefox', 'firefox'],
@@ -137,8 +138,7 @@ export class BrowserEngine {
             await this.close();
         }
         this.launching = true;
-        this.consoleLogs = [];
-        this.networkEvents = [];
+        this.capture.reset();
         try {
             await this.doLaunch(options);
         }
@@ -181,6 +181,9 @@ export class BrowserEngine {
             }
             args.push(`--remote-debugging-port=${port}`);
             args.push('--no-first-run', '--no-default-browser-check');
+            // Open a blank page rather than the New Tab Page, whose own chrome:// requests would
+            // fill the network log (and which may restore the cloned profile's last session).
+            args.push('about:blank');
         }
         const child = spawn(binary, args, {
             stdio: ['ignore', 'ignore', 'pipe'],
@@ -270,33 +273,15 @@ export class BrowserEngine {
             if (tree && tree.contexts && tree.contexts.length > 0) {
                 this.currentContextId = tree.contexts[0].context;
             }
-            // Subscribe to log and network events
-            try {
-                await this.bidi.send('session.subscribe', {
-                    events: ['log.entryAdded', 'network.responseCompleted']
-                });
-                this.bidi.on('log.entryAdded', (params) => {
-                    this.consoleLogs.push({
-                        level: params.level || 'info',
-                        text: params.text || JSON.stringify(params),
-                        timestamp: params.timestamp || Date.now()
-                    });
-                    if (this.consoleLogs.length > 200)
-                        this.consoleLogs.shift();
-                });
-                this.bidi.on('network.responseCompleted', (params) => {
-                    this.networkEvents.push({
-                        method: params.request?.method || 'GET',
-                        url: params.request?.url || '',
-                        status: params.response?.status,
-                        timestamp: Date.now()
-                    });
-                    if (this.networkEvents.length > 200)
-                        this.networkEvents.shift();
-                });
-            }
-            catch {
-                // Event subscription may vary by browser build
+            // Subscribe one event at a time: a build without one of them still gets the rest.
+            for (const event of Capture.BIDI_EVENTS) {
+                try {
+                    await this.bidi.send('session.subscribe', { events: [event] });
+                    this.bidi.on(event, (params) => this.capture.onBiDi(event, params));
+                }
+                catch {
+                    // not supported by this browser build
+                }
             }
         }
         else {
@@ -311,26 +296,11 @@ export class BrowserEngine {
             await this.cdp.send('Runtime.enable');
             await this.cdp.send('DOM.enable');
             await this.cdp.send('Network.enable');
-            this.cdp.on('Runtime.consoleAPICalled', (params) => {
-                const text = (params.args || []).map((a) => a.value || a.description || '').join(' ');
-                this.consoleLogs.push({
-                    level: params.type || 'info',
-                    text,
-                    timestamp: Date.now()
-                });
-                if (this.consoleLogs.length > 200)
-                    this.consoleLogs.shift();
-            });
-            this.cdp.on('Network.responseReceived', (params) => {
-                this.networkEvents.push({
-                    method: 'HTTP',
-                    url: params.response?.url || '',
-                    status: params.response?.status,
-                    timestamp: Date.now()
-                });
-                if (this.networkEvents.length > 200)
-                    this.networkEvents.shift();
-            });
+            // Log.entryAdded: the browser's own messages (CSP violations, failed loads, deprecations).
+            await this.cdp.send('Log.enable');
+            for (const event of Capture.CDP_EVENTS) {
+                this.cdp.on(event, (params) => this.capture.onCDP(event, params));
+            }
         }
     }
     async waitForPort(port, timeoutMs) {
@@ -790,16 +760,10 @@ export class BrowserEngine {
         return loaded;
     }
     getLogs(clear = false) {
-        const copy = [...this.consoleLogs];
-        if (clear)
-            this.consoleLogs = [];
-        return copy;
+        return this.capture.getLogs(clear);
     }
     getNetwork(clear = false) {
-        const copy = [...this.networkEvents];
-        if (clear)
-            this.networkEvents = [];
-        return copy;
+        return this.capture.getNetwork(clear);
     }
     /**
      * SIGTERM the browser's process group and wait for it to exit (SIGKILL after a grace
