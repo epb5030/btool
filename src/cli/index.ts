@@ -28,7 +28,8 @@ const VALUE_FLAGS: Record<string, string[]> = {
  * flags count, so text that looks like a flag (type '#q' -t) is still text.
  */
 export function flagMissingValue(args: string[]): string | undefined {
-  const flags = VALUE_FLAGS[args[0]];
+  // Own keys only: `btool toString x` must reach "Unknown command", not Object.prototype.toString.
+  const flags = Object.prototype.hasOwnProperty.call(VALUE_FLAGS, args[0]) ? VALUE_FLAGS[args[0]] : undefined;
   const last = args[args.length - 1];
   return flags && args.length > 1 && flags.includes(last) ? last : undefined;
 }

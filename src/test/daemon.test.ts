@@ -245,5 +245,8 @@ describe('CLI flag values', () => {
     assert.strictEqual(flagMissingValue(['fill', '#q', '--url']), undefined);
     assert.strictEqual(flagMissingValue(['press', '-s']), undefined);
     assert.strictEqual(flagMissingValue(['press', 'Enter', '--on']), '--on');
+    // A command name that is an Object.prototype key is just an unknown command.
+    assert.strictEqual(flagMissingValue(['toString', 'x']), undefined);
+    assert.strictEqual(flagMissingValue(['constructor', '--port']), undefined);
   });
 });
