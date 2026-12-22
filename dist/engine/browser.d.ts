@@ -108,6 +108,10 @@ export declare class BrowserEngine {
     private tabOrder;
     /** CDP sessions already attached and enabled, by target id. */
     private cdpSessions;
+    /** BiDi iframe context -> parent context. */
+    private frameParent;
+    /** The tab (top-level context) a BiDi context belongs to. */
+    private topContext;
     /** Switch to popups (tabs opened by a page) as soon as they open. */
     followPopups: boolean;
     private get currentTabId();
@@ -183,6 +187,11 @@ export declare class BrowserEngine {
      * (a click would hit the other element). A click on an element's <label> counts as on it.
      */
     private elementPoint;
+    /**
+     * Focus an element to send keys to. Unlike focusForTyping it accepts read-only fields and any
+     * focusable element (Tab, arrows, Ctrl+C there are normal), and leaves the selection alone.
+     */
+    private focusForKeys;
     /** Focus a field for typing: caret at the end, or everything selected when `clear`. */
     private focusForTyping;
     private dispatchCdp;

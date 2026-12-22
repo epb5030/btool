@@ -30,6 +30,8 @@ export declare class Capture {
     network: NetworkEvent[];
     /** In-flight requests by protocol request key. */
     private open;
+    /** BiDi browsing context of each in-flight request, when known. */
+    private openContext;
     /** CDP monotonic timestamps (seconds) of request starts, for durations. */
     private cdpStart;
     constructor(now?: () => number);
@@ -42,8 +44,11 @@ export declare class Capture {
      * listed as pending but no longer count against network idle.
      */
     abandonInFlight(): void;
-    /** Requests started and not yet finished or failed. */
-    inFlight(): number;
+    /**
+     * Requests started and not yet finished or failed; with `inContext`, only those whose
+     * browsing context it accepts (it gets undefined when the context isn't known).
+     */
+    inFlight(inContext?: (context: string | undefined) => boolean): number;
     private addLog;
     private startRequest;
     private finish;

@@ -61,7 +61,8 @@ describe('MCP tools go through the backend', () => {
     assert.deepStrictEqual(requests[1].payload, { selector: '3', waitForMs: 5000, button: undefined, clickCount: undefined, force: undefined, method: undefined });
     assert.strictEqual(requests[1].timeoutMs, 120000 + 5000, 'the round trip allows for the post-click wait');
     await client.callTool({ name: 'browser_cookies_save', arguments: { path: 'c.json' } });
-    assert.deepStrictEqual(requests[2], { action: 'cookies-save', payload: { path: 'c.json' }, timeoutMs: 120000 });
+    // Relative paths are resolved in the MCP server's cwd, not the shared daemon's.
+    assert.deepStrictEqual(requests[2], { action: 'cookies-save', payload: { path: path.resolve('c.json') }, timeoutMs: 120000 });
   });
 
   test('system_exec defaults cwd to the MCP server\'s and has no round-trip timeout', async () => {
@@ -168,6 +169,28 @@ describe('MCP shares the daemon with the CLI', () => {
     await backend.close();
     for (let i = 0; i < 50 && fs.existsSync(socket); i++) await new Promise((r) => setTimeout(r, 50));
     assert.strictEqual(await probeDaemon(socket), 'absent');
+  });
+
+  test('a daemon the user started after ours was stopped is left alone', async () => {
+    const socket = path.join(dir, 'replaced.sock');
+    process.env.BTOOL_SOCKET = socket;
+    const backend = new DaemonBackend(() => {});
+    const client = await connect(backend);
+    await client.callTool({ name: 'system_exec', arguments: { command: 'true' } });
+    // Ours is stopped (browser_stop, or `btool stop`), and the user starts their own.
+    await DaemonClient.send({ action: 'stop' });
+    for (let i = 0; i < 50 && fs.existsSync(socket); i++) await new Promise((r) => setTimeout(r, 50));
+    // Theirs runs in its own process, as `btool start` would.
+    assert.strictEqual((await DaemonClient.ensureRunning({ sweep: false })).spawned, true);
+    try {
+      await backend.close();
+      // A stop would take a moment to land: give it time before checking.
+      await new Promise((r) => setTimeout(r, 300));
+      assert.strictEqual(await probeDaemon(socket), 'running');
+    } finally {
+      if ((await probeDaemon(socket)) === 'running') await DaemonClient.send({ action: 'stop' });
+      for (let i = 0; i < 50 && fs.existsSync(socket); i++) await new Promise((r) => setTimeout(r, 50));
+    }
   });
 
   test('a daemon that was already running is left alone', async () => {

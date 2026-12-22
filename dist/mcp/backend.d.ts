@@ -17,12 +17,14 @@ export declare class DaemonBackend implements Backend {
     private readonly log;
     readonly mode: "daemon";
     private ready;
-    /** Whether a daemon this process spawned may still be running. */
-    private owns;
+    /** The pid of the daemon this process spawned, if any: only that one is stopped on exit. */
+    private ownedPid;
     constructor(log?: (msg: string) => void);
     private ensure;
     send(request: DaemonRequest, timeoutMs?: number): Promise<DaemonResponse>;
     isUp(): Promise<boolean>;
+    /** The pid of the daemon on the socket now, or null. */
+    private daemonPid;
     close(): Promise<void>;
 }
 /**

@@ -362,6 +362,32 @@ describe('waitFor', () => {
     assert.strictEqual(BrowserEngine.urlMatcher('/dash')('https://a/dashboard'), true);
     assert.strictEqual(BrowserEngine.urlMatcher('/DASH/i')('https://a/dashboard'), true);
     assert.strictEqual(BrowserEngine.urlMatcher('/^http:/')('https://a/'), false);
-    assert.throws(() => BrowserEngine.urlMatcher('/(/'), /Invalid URL regex/);
+    // Not a valid regex: matched as text, not an error.
+    assert.strictEqual(BrowserEngine.urlMatcher('/(/')('https://a/(/b'), true);
+  });
+
+  test('urlMatcher: a path with lowercase segments is a path, not /regex/flags', () => {
+    assert.strictEqual(BrowserEngine.urlMatcher('/account/profile')('https://a/account/profile?x=1'), true);
+    assert.strictEqual(BrowserEngine.urlMatcher('/api/v1/users')('https://a/api/v1/users'), true);
+    assert.strictEqual(BrowserEngine.urlMatcher('/en/docs')('https://a/fr/docs'), false);
+    // Repeated flags aren't flags either.
+    assert.strictEqual(BrowserEngine.urlMatcher('/a/ii')('https://x/a/ii'), true);
+    // g/y would make test() stateful between polls; they are dropped.
+    const g = BrowserEngine.urlMatcher('/dash/g');
+    assert.strictEqual(g('https://a/dash'), true);
+    assert.strictEqual(g('https://a/dash'), true);
+  });
+
+  test('BiDi network idle counts only the current tab and its iframes', async () => {
+    const engine = new BrowserEngine();
+    (engine as any).bidi = { send: async () => ({ type: 'success', result: { type: 'object', value: [] } }) };
+    (engine as any).currentContextId = 'tab2';
+    (engine as any).frameParent.set('frame2', 'tab2');
+    // A long poll in a background tab never finishes.
+    engine.capture.onBiDi('network.beforeRequestSent', { context: 'tab1', request: { request: 'bg', method: 'GET', url: 'poll' }, timestamp: 1 });
+    await engine.waitFor({ networkIdleMs: 20 }, 1000, 5);
+    // A request in the current tab's iframe does count.
+    engine.capture.onBiDi('network.beforeRequestSent', { context: 'frame2', request: { request: 'fr', method: 'GET', url: 'f' }, timestamp: 1 });
+    await assert.rejects(engine.waitFor({ networkIdleMs: 10 }, 40, 5), /1 requests still in flight/);
   });
 });

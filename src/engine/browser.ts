@@ -372,11 +372,18 @@ export class BrowserEngine {
         }
       }
       this.bidi.on('browsingContext.contextCreated', (p) => {
-        if (p?.parent) return; // an iframe
+        if (p?.parent) {
+          // an iframe: remember its parent, to tell which tab its requests belong to
+          this.frameParent.set(p.context, p.parent);
+          return;
+        }
         this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
       });
       this.bidi.on('browsingContext.contextDestroyed', (p) => {
-        if (p?.parent) return;
+        if (p?.parent) {
+          this.frameParent.delete(p.context);
+          return;
+        }
         this.onTabClosed(p.context);
       });
 
@@ -431,6 +438,15 @@ export class BrowserEngine {
   private tabOrder: string[] = [];
   /** CDP sessions already attached and enabled, by target id. */
   private cdpSessions = new Map<string, string>();
+  /** BiDi iframe context -> parent context. */
+  private frameParent = new Map<string, string>();
+
+  /** The tab (top-level context) a BiDi context belongs to. */
+  private topContext(ctx: string): string {
+    for (let i = 0; i < 50 && this.frameParent.has(ctx); i++) ctx = this.frameParent.get(ctx)!;
+    return ctx;
+  }
+
   /** Switch to popups (tabs opened by a page) as soon as they open. */
   public followPopups = false;
 
@@ -771,7 +787,7 @@ export class BrowserEngine {
     // Parse first, so a bad key name fails before anything is focused.
     const calls = this.bidi ? null : cdpChord(chord);
     const sources = this.bidi ? bidiChord(chord) : null;
-    if (target) await this.focusForTyping(target, false);
+    if (target) await this.focusForKeys(target);
     if (sources) await this.performBiDi(sources);
     else await this.dispatchCdp(calls!);
   }
@@ -822,8 +838,10 @@ export class BrowserEngine {
       await this.elementPoint(options.target, true);
       return await this.evaluate(position);
     }
+    // Scroll the target into view first (only if it isn't already, so the wheel delta still
+    // starts from where the page is), then wheel over its center.
     const { x, y } = options.target
-      ? await this.elementPoint(options.target, true, false)
+      ? await this.elementPoint(options.target, true, 'if-needed')
       : await this.evaluate('({ x: window.innerWidth / 2, y: window.innerHeight / 2 })');
     const before = JSON.stringify(await this.evaluate(position));
     if (this.bidi) await this.performBiDi(bidiWheel(x, y, options.deltaX ?? 0, options.deltaY ?? 0));
@@ -853,13 +871,16 @@ export class BrowserEngine {
    * refuses an element that is hidden, has no size, or is covered by another element there
    * (a click would hit the other element). A click on an element's <label> counts as on it.
    */
-  private async elementPoint(target: string, force = false, scroll = true): Promise<{ x: number; y: number }> {
+  private async elementPoint(target: string, force = false, scroll: boolean | 'if-needed' = true): Promise<{ x: number; y: number }> {
     const selector = toSelector(target);
     const res = await this.evaluate(withDeepDom(`
       const sel = ${JSON.stringify(selector)};
       const el = __find(sel);
       if (!el) throw new Error("Element not found: " + sel);
-      ${scroll ? "el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });" : ''}
+      ${scroll === 'if-needed'
+        ? `{ const r = __rect(el); const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }`
+        : scroll ? "el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });" : ''}
       const box = __rect(el);
       if (box.width === 0 || box.height === 0) {
         return { error: "Element " + sel + " has no size (hidden, or display: none)" };
@@ -882,6 +903,26 @@ export class BrowserEngine {
         'or the js method (el.click()).');
     }
     return { x: res.x, y: res.y };
+  }
+
+  /**
+   * Focus an element to send keys to. Unlike focusForTyping it accepts read-only fields and any
+   * focusable element (Tab, arrows, Ctrl+C there are normal), and leaves the selection alone.
+   */
+  private async focusForKeys(target: string): Promise<void> {
+    const selector = toSelector(target);
+    await this.evaluate(withDeepDom(`
+      const sel = ${JSON.stringify(selector)};
+      const el = __find(sel);
+      if (!el) throw new Error("Element not found: " + sel);
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      el.focus();
+      const active = el.getRootNode().activeElement;
+      if (active !== el && !(el.contains && el.contains(active))) {
+        throw new Error("Could not focus " + sel + " (a <" + el.tagName.toLowerCase() + "> is not focusable; give it a tabindex, or press without --on)");
+      }
+      return true;
+    `));
   }
 
   /** Focus a field for typing: caret at the end, or everything selected when `clear`. */
@@ -957,7 +998,10 @@ export class BrowserEngine {
       let met = false;
       if (kind === 'networkIdleMs') {
         if (!this.isActive) throw new Error('No active browser connection');
-        const inFlight = this.capture.inFlight();
+        // Only the current tab's requests: a background tab that keeps polling isn't this page.
+        const inFlight = this.bidi
+          ? this.capture.inFlight((ctx) => ctx === undefined || this.topContext(ctx) === this.currentContextId)
+          : this.capture.inFlight();
         if (inFlight > 0) idleSince = null;
         else idleSince ??= Date.now();
         met = idleSince !== null && Date.now() - idleSince >= condition.networkIdleMs!;
@@ -989,15 +1033,16 @@ export class BrowserEngine {
 
   /** "/re/flags" is a regex; anything else matches as a substring. */
   static urlMatcher(pattern: string): (url: string) => boolean {
-    const m = /^\/(.+)\/([a-z]*)$/.exec(pattern);
-    if (m) {
-      let re: RegExp;
+    // /regex/flags, but only with real flags: /account/profile is a path, not regex "account"
+    // with flags "profile". Anything that isn't a valid regex is matched as plain text.
+    const m = /^\/(.+)\/([dgimsuyv]*)$/.exec(pattern);
+    if (m && new Set(m[2]).size === m[2].length) {
       try {
-        re = new RegExp(m[1], m[2]);
-      } catch (err: any) {
-        throw new Error(`Invalid URL regex ${pattern}: ${err.message}`);
+        const re = new RegExp(m[1], m[2].replace(/[gy]/g, ''));
+        return (url) => re.test(url);
+      } catch {
+        // not a regex after all
       }
-      return (url) => re.test(url);
     }
     return (url) => url.includes(pattern);
   }
@@ -1395,5 +1440,6 @@ export class BrowserEngine {
     this.debugPort = null;
     this.tabOrder = [];
     this.cdpSessions.clear();
+    this.frameParent.clear();
   }
 }

@@ -51,6 +51,8 @@ export class Capture {
   network: NetworkEvent[] = [];
   /** In-flight requests by protocol request key. */
   private open = new Map<string, NetworkEvent>();
+  /** BiDi browsing context of each in-flight request, when known. */
+  private openContext = new Map<string, string>();
   /** CDP monotonic timestamps (seconds) of request starts, for durations. */
   private cdpStart = new Map<string, number>();
 
@@ -60,6 +62,7 @@ export class Capture {
     this.logs = [];
     this.network = [];
     this.open.clear();
+    this.openContext.clear();
     this.cdpStart.clear();
   }
 
@@ -82,12 +85,19 @@ export class Capture {
    */
   abandonInFlight(): void {
     this.open.clear();
+    this.openContext.clear();
     this.cdpStart.clear();
   }
 
-  /** Requests started and not yet finished or failed. */
-  inFlight(): number {
-    return this.open.size;
+  /**
+   * Requests started and not yet finished or failed; with `inContext`, only those whose
+   * browsing context it accepts (it gets undefined when the context isn't known).
+   */
+  inFlight(inContext?: (context: string | undefined) => boolean): number {
+    if (!inContext) return this.open.size;
+    let n = 0;
+    for (const key of this.open.keys()) if (inContext(this.openContext.get(key))) n++;
+    return n;
   }
 
   private addLog(entry: LogEntry): void {
@@ -100,7 +110,7 @@ export class Capture {
     this.network.push(ev);
     if (this.network.length > MAX_ENTRIES) {
       const dropped = this.network.shift()!;
-      for (const [k, v] of this.open) if (v === dropped) this.open.delete(k);
+      for (const [k, v] of this.open) if (v === dropped) { this.open.delete(k); this.openContext.delete(k); }
     }
   }
 
@@ -109,7 +119,10 @@ export class Capture {
     if (!ev) return undefined;
     Object.assign(ev, update);
     ev.durationMs = Math.max(0, Math.round((endMs ?? this.now()) - ev.timestamp));
-    if (ev.state !== 'pending') this.open.delete(key);
+    if (ev.state !== 'pending') {
+      this.open.delete(key);
+      this.openContext.delete(key);
+    }
     return ev;
   }
 
@@ -142,6 +155,7 @@ export class Capture {
           state: 'pending',
           timestamp: p.timestamp || this.now()
         });
+        if (typeof p.context === 'string') this.openContext.set(key, p.context);
         break;
       case 'network.responseCompleted':
         if (!this.open.has(key)) {

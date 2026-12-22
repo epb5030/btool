@@ -1,5 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import * as path from 'node:path';
 import { z } from 'zod';
 import { DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
@@ -74,9 +75,10 @@ export function createMcpServer(backend) {
             selector: z.string().optional().describe('Capture only this element: CSS selector or numeric ID from browser_elements'),
             inline: z.boolean().optional().default(true).describe('Return the image itself; false returns only the saved path (saves tokens)')
         },
-        request: ({ path, fullPage, selector, inline }) => ({
+        // Paths are resolved here: the shared daemon's cwd is wherever it was first started.
+        request: ({ path: file, fullPage, selector, inline }) => ({
             action: 'screenshot',
-            payload: { path, fullPage, selector, includeData: inline }
+            payload: { path: file === undefined ? undefined : path.resolve(file), fullPage, selector, includeData: inline }
         }),
         result: (data, { inline }) => {
             const { base64, ...info } = data || {};
@@ -259,14 +261,14 @@ export function createMcpServer(backend) {
         name: 'browser_cookies_save',
         description: 'Save the session\'s cookies to a JSON file (they may include login sessions: keep the file private)',
         shape: { path: z.string().describe('File to write, e.g. cookies.json') },
-        request: ({ path }) => ({ action: 'cookies-save', payload: { path } }),
+        request: ({ path: file }) => ({ action: 'cookies-save', payload: { path: path.resolve(file) } }),
         result: (data) => ({ path: data?.path, message: `Cookies saved to ${data?.path}` })
     });
     register({
         name: 'browser_cookies_load',
         description: 'Load cookies from a JSON file written by browser_cookies_save (or `btool cookies save`)',
         shape: { path: z.string().describe('File to read') },
-        request: ({ path }) => ({ action: 'cookies-load', payload: { path } }),
+        request: ({ path: file }) => ({ action: 'cookies-load', payload: { path: path.resolve(file) } }),
         result: (data) => ({ loaded: data?.loaded, message: `Loaded ${data?.loaded} cookies` })
     });
     server.tool('browser_status', 'Show whether a browser session is running, which browser, and whether it is shared with the CLI daemon', {}, async () => {

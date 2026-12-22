@@ -129,7 +129,7 @@ export async function handleCLI(args) {
                     targetPath = args[i];
                 }
             }
-            const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath, fullPage, selector } });
+            const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
             if (res.success) {
                 const size = res.data.width ? ` (${res.data.width}x${res.data.height})` : '';
                 console.log(`✓ Screenshot saved: ${res.data.path}${size}`);
@@ -176,7 +176,7 @@ export async function handleCLI(args) {
             }
             else if (sub === 'save') {
                 const targetPath = args[2] || 'cookies.json';
-                const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: targetPath } });
+                const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
                 if (res.success) {
                     console.log(`✓ Cookies saved to: ${res.data.path}`);
                 }
@@ -191,7 +191,7 @@ export async function handleCLI(args) {
                     console.error('Usage: btool cookies load <path>');
                     process.exit(1);
                 }
-                const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: sourcePath } });
+                const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
                 if (res.success) {
                     console.log(`✓ Loaded ${res.data.loaded} cookies.`);
                 }

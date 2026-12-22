@@ -29,6 +29,8 @@ export class Capture {
     network = [];
     /** In-flight requests by protocol request key. */
     open = new Map();
+    /** BiDi browsing context of each in-flight request, when known. */
+    openContext = new Map();
     /** CDP monotonic timestamps (seconds) of request starts, for durations. */
     cdpStart = new Map();
     constructor(now = Date.now) {
@@ -38,6 +40,7 @@ export class Capture {
         this.logs = [];
         this.network = [];
         this.open.clear();
+        this.openContext.clear();
         this.cdpStart.clear();
     }
     getLogs(clear = false) {
@@ -59,11 +62,21 @@ export class Capture {
      */
     abandonInFlight() {
         this.open.clear();
+        this.openContext.clear();
         this.cdpStart.clear();
     }
-    /** Requests started and not yet finished or failed. */
-    inFlight() {
-        return this.open.size;
+    /**
+     * Requests started and not yet finished or failed; with `inContext`, only those whose
+     * browsing context it accepts (it gets undefined when the context isn't known).
+     */
+    inFlight(inContext) {
+        if (!inContext)
+            return this.open.size;
+        let n = 0;
+        for (const key of this.open.keys())
+            if (inContext(this.openContext.get(key)))
+                n++;
+        return n;
     }
     addLog(entry) {
         this.logs.push(entry);
@@ -76,8 +89,10 @@ export class Capture {
         if (this.network.length > MAX_ENTRIES) {
             const dropped = this.network.shift();
             for (const [k, v] of this.open)
-                if (v === dropped)
+                if (v === dropped) {
                     this.open.delete(k);
+                    this.openContext.delete(k);
+                }
         }
     }
     finish(key, update, endMs) {
@@ -86,8 +101,10 @@ export class Capture {
             return undefined;
         Object.assign(ev, update);
         ev.durationMs = Math.max(0, Math.round((endMs ?? this.now()) - ev.timestamp));
-        if (ev.state !== 'pending')
+        if (ev.state !== 'pending') {
             this.open.delete(key);
+            this.openContext.delete(key);
+        }
         return ev;
     }
     // ---- WebDriver BiDi ----
@@ -117,6 +134,8 @@ export class Capture {
                     state: 'pending',
                     timestamp: p.timestamp || this.now()
                 });
+                if (typeof p.context === 'string')
+                    this.openContext.set(key, p.context);
                 break;
             case 'network.responseCompleted':
                 if (!this.open.has(key)) {

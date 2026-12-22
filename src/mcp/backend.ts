@@ -23,8 +23,8 @@ const stderrLog = (msg: string) => process.stderr.write(`btool: ${msg}\n`);
 export class DaemonBackend implements Backend {
   readonly mode = 'daemon' as const;
   private ready: Promise<void> | null = null;
-  /** Whether a daemon this process spawned may still be running. */
-  private owns = false;
+  /** The pid of the daemon this process spawned, if any: only that one is stopped on exit. */
+  private ownedPid: number | null = null;
 
   constructor(private readonly log: (msg: string) => void = stderrLog) {}
 
@@ -32,9 +32,9 @@ export class DaemonBackend implements Backend {
     if (!this.ready) {
       // One promise for concurrent first calls, so only one daemon is spawned.
       this.ready = DaemonClient.ensureRunning({ log: this.log }).then(
-        ({ spawned }) => {
+        async ({ spawned }) => {
           if (spawned) {
-            this.owns = true;
+            this.ownedPid = await this.daemonPid();
             this.log(`started the btool daemon (socket ${socketPath()}); it stops when this MCP server exits`);
           }
         },
@@ -65,15 +65,28 @@ export class DaemonBackend implements Backend {
     return (await probeDaemon()) === 'running';
   }
 
+  /** The pid of the daemon on the socket now, or null. */
+  private async daemonPid(): Promise<number | null> {
+    try {
+      const res = await DaemonClient.send({ action: 'status' }, 5000);
+      return res.success && typeof res.data?.pid === 'number' ? res.data.pid : null;
+    } catch {
+      return null;
+    }
+  }
+
   async close(): Promise<void> {
-    if (!this.owns) return;
-    this.owns = false;
-    if ((await probeDaemon()) === 'running') {
-      try {
-        await DaemonClient.send({ action: 'stop' }, 20000);
-      } catch (err: any) {
-        this.log(`could not stop the daemon: ${err?.message || err}`);
-      }
+    const owned = this.ownedPid;
+    this.ownedPid = null;
+    if (owned === null || (await probeDaemon()) !== 'running') return;
+    // The daemon we started may have been stopped and replaced by one the user started from the
+    // CLI (`btool stop`, then `btool start`): leave that one alone.
+    const current = await this.daemonPid();
+    if (current !== owned) return;
+    try {
+      await DaemonClient.send({ action: 'stop' }, 20000);
+    } catch (err: any) {
+      this.log(`could not stop the daemon: ${err?.message || err}`);
     }
   }
 }
