@@ -5,7 +5,7 @@ async function main() {
   const args = process.argv.slice(2);
 
   if (args.includes('--mcp')) {
-    await runMCPServer();
+    await runMCPServer({ standalone: args.includes('--standalone') || undefined });
   } else {
     await handleCLI(args);
   }

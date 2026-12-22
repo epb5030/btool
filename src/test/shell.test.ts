@@ -66,7 +66,7 @@ describe('daemon request handling', () => {
   function serverWithEngine(engine: Record<string, any>) {
     const server = new DaemonServer();
     (server as any).engine = engine;
-    return (req: any) => (server as any).handleRequest(req);
+    return (req: any) => server.handle(req);
   }
 
   test('click passes waitForMs through to the engine', async () => {

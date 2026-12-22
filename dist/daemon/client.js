@@ -120,6 +120,10 @@ export class DaemonClient {
         const deadline = Date.now() + (options.startTimeoutMs ?? 10000);
         while (Date.now() < deadline) {
             if (exit) {
+                // Another process may have spawned a daemon at the same moment; ours then refuses
+                // to take over its socket and exits. Use that one.
+                if ((await probeDaemon(socket, 1000)) === 'running')
+                    return { spawned: false };
                 const e = exit;
                 const tail = logTail(logFile);
                 throw new Error(`The btool daemon exited during startup (${e.signal ? `signal ${e.signal}` : `exit code ${e.code}`}). ` +

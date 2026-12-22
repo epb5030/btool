@@ -17,10 +17,12 @@ export class DaemonServer {
     }
     /** Stop listening and remove the socket file; already-open connections can still be answered. */
     releaseSocket() {
-        if (this.server) {
-            this.server.close();
-            this.server = null;
-        }
+        // Only a server that listened owns the socket file. An in-process server (MCP --standalone)
+        // must not remove the shared daemon's socket.
+        if (!this.server)
+            return;
+        this.server.close();
+        this.server = null;
         try {
             fs.unlinkSync(this.socket);
         }
@@ -64,7 +66,7 @@ export class DaemonServer {
                             this.releaseSocket();
                         }
                         const started = Date.now();
-                        const res = await this.handleRequest(req);
+                        const res = await this.handle(req);
                         if (req.action !== 'status')
                             this.log(`${req.action} ${res.success ? 'ok' : `failed: ${res.error}`} (${Date.now() - started}ms)`);
                         socket.write(JSON.stringify(res) + '\n', () => {
@@ -82,11 +84,14 @@ export class DaemonServer {
         // whatever the umask. The socket file is created inside listen(), so a umask of 0177
         // set around that call makes it 0600 from the start; chmod afterwards as a backstop.
         await new Promise((resolve, reject) => {
-            this.server.once('error', reject);
+            this.server.once('error', (err) => {
+                this.server = null; // never listened, so the socket file (if any) isn't ours to remove
+                reject(err);
+            });
             const previous = process.umask(0o177);
             try {
                 this.server.listen(this.socket, () => {
-                    this.server.off('error', reject);
+                    this.server.removeAllListeners('error');
                     resolve();
                 });
             }
@@ -97,7 +102,8 @@ export class DaemonServer {
         fs.chmodSync(this.socket, 0o600);
         this.log(`listening on ${this.socket} (pid ${process.pid})`);
     }
-    async handleRequest(req) {
+    /** Run one request against the browser engine. Errors come back as `{ success: false }`. */
+    async handle(req) {
         try {
             switch (req.action) {
                 case 'start': {

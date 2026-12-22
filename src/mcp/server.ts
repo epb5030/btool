@@ -1,299 +1,260 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { BrowserEngine, BrowserType } from '../engine/browser.js';
-import { ShellRunner } from '../engine/shell.js';
+import { DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
+import type { DaemonRequest } from '../daemon/server.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
+import { Backend, DaemonBackend, InProcessBackend } from './backend.js';
 
-export async function runMCPServer(): Promise<void> {
-  const server = new McpServer({
-    name: 'btool',
-    version: '0.1.0'
-  });
+type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+type ToolResult = { content: Content[]; isError?: boolean };
 
-  const engine = new BrowserEngine();
+function json(value: unknown): Content {
+  return { type: 'text', text: JSON.stringify(value, null, 2) };
+}
 
-  // The browser runs detached, so it outlives this process unless we close it. An MCP client
-  // disconnects by closing our stdin; also cover signals and crashes.
-  const { shutdown } = installShutdownHandlers({ cleanup: () => engine.close(), watchStdin: true });
+/**
+ * One MCP tool backed by one daemon request.
+ * - `request` turns the tool's arguments into the request (and its round-trip timeout);
+ * - `result` shapes a successful response's data into the tool's reply.
+ */
+interface ToolSpec<S extends z.ZodRawShape> {
+  name: string;
+  description: string;
+  shape: S;
+  request: (args: z.infer<z.ZodObject<S>>) => DaemonRequest & { timeoutMs?: number };
+  result?: (data: any, args: z.infer<z.ZodObject<S>>) => Record<string, unknown> | Content[];
+}
 
-  server.tool(
-    'browser_start',
-    'Start a browser session (Zen Browser, Firefox, or Brave)',
-    {
+/** Build the MCP server around a backend. Exported for tests, which use an in-memory transport. */
+export function createMcpServer(backend: Backend): McpServer {
+  const server = new McpServer({ name: 'btool', version: '0.1.0' });
+
+  function register<S extends z.ZodRawShape>(spec: ToolSpec<S>): void {
+    const handler = async (args: any): Promise<ToolResult> => {
+      try {
+        const { timeoutMs, ...request } = spec.request(args);
+        const res = await backend.send(request as DaemonRequest, timeoutMs ?? DEFAULT_DAEMON_TIMEOUT_MS);
+        if (!res.success) {
+          return { content: [json({ action: spec.name, success: false, error: res.error })], isError: true };
+        }
+        const shaped = spec.result ? spec.result(res.data, args) : {};
+        if (Array.isArray(shaped)) return { content: shaped };
+        return { content: [json({ action: spec.name, success: true, ...shaped })] };
+      } catch (err: any) {
+        return { content: [json({ action: spec.name, success: false, error: err?.message || String(err) })], isError: true };
+      }
+    };
+    (server.tool as any)(spec.name, spec.description, spec.shape, handler);
+  }
+
+  register({
+    name: 'browser_start',
+    description: 'Start a browser session (Zen Browser, Firefox, or Brave). The session is shared with the btool CLI.',
+    shape: {
       browser: z.enum(['zen', 'firefox', 'brave']).default('zen').describe('Browser target to launch'),
       headless: z.boolean().default(true).describe('Whether to run headless'),
-      profile: z.string().optional().describe('Path to specific browser profile directory'),
+      profile: z.string().optional().describe('Profile name, or path to a profile directory (always cloned, never used in place)'),
       port: z.number().optional().default(9222).describe('Remote debugging port'),
       restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing')
     },
-    async ({ browser, headless, profile, port, restart }) => {
-      try {
-        const restarted = restart && engine.isActive;
-        await engine.launch({ browser: browser as BrowserType, headless, profile, port, restart });
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: true, browser, port, restarted, message: `${restarted ? 'Restarted' : 'Started'} ${browser} browser session on port ${port}` }, null, 2) }]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_start', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+    request: ({ browser, headless, profile, port, restart }) => ({ action: 'start', payload: { browser, headless, profile, port, restart } }),
+    result: (data, { browser, port }) => ({
+      browser,
+      port,
+      restarted: Boolean(data?.restarted),
+      message: `${data?.restarted ? 'Restarted' : 'Started'} ${browser} browser session on port ${port}`
+    })
+  });
 
-  server.tool(
-    'browser_navigate',
-    'Navigate the active browser to a URL',
-    {
-      url: z.string().describe('URL to navigate to')
-    },
-    async ({ url }) => {
-      try {
-        await engine.navigate(url);
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_navigate', success: true, url, message: `Navigated to ${url}` }, null, 2) }]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_navigate', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+  register({
+    name: 'browser_navigate',
+    description: 'Navigate the active browser to a URL',
+    shape: { url: z.string().describe('URL to navigate to') },
+    request: ({ url }) => ({ action: 'navigate', payload: { url } }),
+    result: (_data, { url }) => ({ url, message: `Navigated to ${url}` })
+  });
 
-  server.tool(
-    'browser_snapshot',
-    'Get current page title, URL, and visible text content',
-    {},
-    async () => {
-      try {
-        const snap = await engine.getSnapshot();
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({ action: 'browser_snapshot', success: true, title: snap.title, url: snap.url, content: snap.content }, null, 2)
-            }
-          ]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_snapshot', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+  register({
+    name: 'browser_snapshot',
+    description: 'Get current page title, URL, and visible text content',
+    shape: {},
+    request: () => ({ action: 'snapshot' }),
+    result: (data) => ({ title: data?.title, url: data?.url, content: data?.content })
+  });
 
-  server.tool(
-    'browser_screenshot',
-    'Capture a screenshot of the active browser viewport and save to file',
-    {
-      path: z.string().optional().describe('Target output path for the PNG file')
-    },
-    async ({ path }) => {
-      try {
-        const res = await engine.captureScreenshot(path);
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_screenshot', success: true, path: res.path, base64: res.base64, message: `Screenshot captured and saved to: ${res.path}` }, null, 2) }]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_screenshot', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+  register({
+    name: 'browser_screenshot',
+    description: 'Capture a screenshot of the active browser viewport and save to file',
+    shape: { path: z.string().optional().describe('Target output path for the PNG file') },
+    request: ({ path }) => ({ action: 'screenshot', payload: { path } }),
+    result: (data) => ({ path: data?.path, base64: data?.base64, message: `Screenshot captured and saved to: ${data?.path}` })
+  });
 
-  server.tool(
-    'browser_elements',
-    'List all interactive elements (links, buttons, inputs) with numeric IDs for easy clicking',
-    {},
-    async () => {
-      try {
-        const items = await engine.tagElements();
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_elements', success: true, elements: items }, null, 2) }]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_elements', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+  register({
+    name: 'browser_elements',
+    description: 'List all interactive elements (links, buttons, inputs) with numeric IDs for easy clicking',
+    shape: {},
+    request: () => ({ action: 'elements' }),
+    result: (data) => ({ elements: data })
+  });
 
-  server.tool(
-    'browser_click',
-    'Click an element matching numeric ID (e.g. "1") or CSS selector',
-    {
+  register({
+    name: 'browser_click',
+    description: 'Click an element matching numeric ID (e.g. "1") or CSS selector',
+    shape: {
       target: z.string().describe('Numeric element ID from browser_elements or CSS selector'),
       waitForMs: z.number().optional().default(0).describe('Optional milliseconds to wait after click')
     },
-    async ({ target, waitForMs }) => {
-      try {
-        await engine.click(target, waitForMs);
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_click', success: true, target, waitForMs, message: `Clicked ${target}` }, null, 2) }]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_click', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+    request: ({ target, waitForMs }) => ({
+      action: 'click',
+      payload: { selector: target, waitForMs },
+      timeoutMs: DEFAULT_DAEMON_TIMEOUT_MS + (waitForMs ?? 0)
+    }),
+    result: (_data, { target, waitForMs }) => ({ target, waitForMs, message: `Clicked ${target}` })
+  });
 
-  server.tool(
-    'browser_fill',
-    'Set the value of an input, textarea, select, checkbox/radio or contenteditable element, matched by numeric ID (e.g. "2") or CSS selector. Works with React/Vue-controlled fields.',
-    {
+  register({
+    name: 'browser_fill',
+    description: 'Set the value of an input, textarea, select, checkbox/radio or contenteditable element, matched by numeric ID (e.g. "2") or CSS selector. Works with React/Vue-controlled fields.',
+    shape: {
       target: z.string().describe('Numeric element ID from browser_elements or CSS selector'),
       value: z.string().describe('Text to enter; for a select, the option value or label; for a checkbox or radio, "true" or "false"')
     },
-    async ({ target, value }) => {
-      try {
-        const result = await engine.fill(target, value);
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: true, target, kind: result.kind, value: result.value, message: `Filled ${target}` }, null, 2) }]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_fill', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+    request: ({ target, value }) => ({ action: 'fill', payload: { selector: target, value } }),
+    result: (data, { target }) => ({ target, kind: data?.kind, value: data?.value, message: `Filled ${target}` })
+  });
 
-  server.tool(
-    'browser_evaluate',
-    'Evaluate JavaScript in the active page context',
-    {
-      expression: z.string().describe('JavaScript code to evaluate')
-    },
-    async ({ expression }) => {
-      try {
-        const result = await engine.evaluate(expression);
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({ action: 'browser_evaluate', success: true, result, message: 'Evaluation complete' }, null, 2)
-            }
-          ]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_evaluate', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+  register({
+    name: 'browser_evaluate',
+    description: 'Evaluate JavaScript in the active page context',
+    shape: { expression: z.string().describe('JavaScript code to evaluate') },
+    request: ({ expression }) => ({ action: 'evaluate', payload: { expression } }),
+    result: (data) => ({ result: data, message: 'Evaluation complete' })
+  });
 
-  server.tool(
-    'system_exec',
-    'Execute a CLI / shell command',
-    {
+  register({
+    name: 'system_exec',
+    description: 'Execute a CLI / shell command',
+    shape: {
       command: z.string().describe('Shell command to execute'),
       cwd: z.string().optional().describe('Working directory for the command (defaults to the MCP server\'s working directory)'),
       timeoutMs: z.number().optional().describe('Kill the command after this many milliseconds (exit code 124)')
     },
-    async ({ command, cwd, timeoutMs }) => {
-      try {
-        const res = await ShellRunner.run(command, { cwd, timeoutMs });
-        return {
-          content: [
-            {
-              type: 'text',
-              text: JSON.stringify({ action: 'system_exec', success: true, exitCode: res.exitCode, timedOut: res.timedOut ?? false, truncated: res.truncated ?? false, stdout: res.stdout, stderr: res.stderr }, null, 2)
-            }
-          ]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'system_exec', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+    // Without a timeout the command may run as long as it likes, so the round trip has none either.
+    request: ({ command, cwd, timeoutMs }) => ({
+      action: 'exec',
+      payload: { command, cwd: cwd ?? process.cwd(), timeoutMs },
+      timeoutMs: timeoutMs ? timeoutMs + DEFAULT_DAEMON_TIMEOUT_MS : 0
+    }),
+    result: (data) => ({
+      exitCode: data?.exitCode,
+      timedOut: data?.timedOut ?? false,
+      truncated: data?.truncated ?? false,
+      stdout: data?.stdout,
+      stderr: data?.stderr
+    })
+  });
+
+  register({
+    name: 'browser_get_logs',
+    description: 'Get recent console logs and errors from the browser',
+    shape: { clear: z.boolean().default(false).describe('Whether to clear logs after fetching') },
+    request: ({ clear }) => ({ action: 'logs', payload: { clear } }),
+    result: (data) => ({ logs: data, count: Array.isArray(data) ? data.length : 0 })
+  });
+
+  register({
+    name: 'browser_get_network',
+    description: 'Get recent network requests and HTTP responses from the browser',
+    shape: { clear: z.boolean().default(false).describe('Whether to clear network events after fetching') },
+    request: ({ clear }) => ({ action: 'network', payload: { clear } }),
+    result: (data) => ({ events: data, count: Array.isArray(data) ? data.length : 0 })
+  });
+
+  register({
+    name: 'browser_cookies_get',
+    description: 'List the cookies of the active browser session',
+    shape: {},
+    request: () => ({ action: 'cookies-get' }),
+    result: (data) => ({ cookies: data, count: Array.isArray(data) ? data.length : 0 })
+  });
+
+  register({
+    name: 'browser_cookies_save',
+    description: 'Save the session\'s cookies to a JSON file (they may include login sessions: keep the file private)',
+    shape: { path: z.string().describe('File to write, e.g. cookies.json') },
+    request: ({ path }) => ({ action: 'cookies-save', payload: { path } }),
+    result: (data) => ({ path: data?.path, message: `Cookies saved to ${data?.path}` })
+  });
+
+  register({
+    name: 'browser_cookies_load',
+    description: 'Load cookies from a JSON file written by browser_cookies_save (or `btool cookies save`)',
+    shape: { path: z.string().describe('File to read') },
+    request: ({ path }) => ({ action: 'cookies-load', payload: { path } }),
+    result: (data) => ({ loaded: data?.loaded, message: `Loaded ${data?.loaded} cookies` })
+  });
 
   server.tool(
-    'browser_get_logs',
-    'Get recent console logs and errors from the browser',
-    {
-      clear: z.boolean().default(false).describe('Whether to clear logs after fetching')
-    },
-    async ({ clear }) => {
-      const logs = engine.getLogs(clear);
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ action: 'browser_get_logs', success: true, logs, count: logs.length }, null, 2) }]
-      };
-    }
-  );
-
-  server.tool(
-    'browser_get_network',
-    'Get recent network requests and HTTP responses from the browser',
-    {
-      clear: z.boolean().default(false).describe('Whether to clear network events after fetching')
-    },
-    async ({ clear }) => {
-      const events = engine.getNetwork(clear);
-      return {
-        content: [{ type: 'text', text: JSON.stringify({ action: 'browser_get_network', success: true, events, count: events.length }, null, 2) }]
-      };
-    }
-  );
-
-  server.tool(
-    'browser_stop',
-    'Close the active browser session',
+    'browser_status',
+    'Show whether a browser session is running, which browser, and whether it is shared with the CLI daemon',
     {},
-    async () => {
+    async (): Promise<ToolResult> => {
       try {
-        await engine.close();
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_stop', success: true, message: 'Browser session closed' }, null, 2) }]
-        };
+        // Don't spawn a daemon just to report that nothing is running.
+        if (!(await backend.isUp())) {
+          return { content: [json({ action: 'browser_status', success: true, mode: backend.mode, daemon: 'not running', activeBrowser: null })] };
+        }
+        const res = await backend.send({ action: 'status' });
+        if (!res.success) return { content: [json({ action: 'browser_status', success: false, error: res.error })], isError: true };
+        return { content: [json({ action: 'browser_status', success: true, mode: backend.mode, ...res.data })] };
       } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_stop', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
+        return { content: [json({ action: 'browser_status', success: false, error: err?.message || String(err) })], isError: true };
       }
     }
   );
 
-  server.tool(
-    'browser_wait_for',
-    'Wait for an element matching a CSS selector to appear in the DOM',
-    {
+  register({
+    name: 'browser_stop',
+    description: 'Close the active browser session (in shared mode this also stops the btool daemon)',
+    shape: {},
+    request: () => ({ action: 'stop' }),
+    result: () => ({ message: 'Browser session closed' })
+  });
+
+  register({
+    name: 'browser_wait_for',
+    description: 'Wait for an element matching a CSS selector to appear in the DOM',
+    shape: {
       selector: z.string().describe('CSS selector to wait for'),
       timeoutMs: z.number().optional().default(30000).describe('Maximum time to wait in milliseconds')
     },
-    async ({ selector, timeoutMs }) => {
-      try {
-        await engine.waitForSelector(selector, timeoutMs);
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_wait_for', success: true, selector, timeoutMs, message: `Element found: ${selector}` }, null, 2) }]
-        };
-      } catch (err: any) {
-        return {
-          content: [{ type: 'text', text: JSON.stringify({ action: 'browser_wait_for', success: false, error: err.message }, null, 2) }],
-          isError: true
-        };
-      }
-    }
-  );
+    request: ({ selector, timeoutMs }) => ({
+      action: 'wait-for',
+      payload: { selector, timeout: timeoutMs },
+      timeoutMs: (timeoutMs ?? 30000) + 30000
+    }),
+    result: (_data, { selector, timeoutMs }) => ({ selector, timeoutMs, message: `Element found: ${selector}` })
+  });
+
+  return server;
+}
+
+export interface McpOptions {
+  /** Run the browser inside this process instead of sharing the daemon's session. */
+  standalone?: boolean;
+}
+
+export async function runMCPServer(options: McpOptions = {}): Promise<void> {
+  const standalone = options.standalone ?? /^(1|true|yes)$/i.test(process.env.BTOOL_MCP_STANDALONE || '');
+  const backend: Backend = standalone ? new InProcessBackend() : new DaemonBackend();
+  const server = createMcpServer(backend);
+
+  // Standalone, the browser runs detached and outlives this process unless we close it; shared,
+  // a daemon we spawned is stopped. An MCP client disconnects by closing our stdin; also cover
+  // signals and crashes.
+  const { shutdown } = installShutdownHandlers({ cleanup: () => backend.close(), watchStdin: true });
 
   const transport = new StdioServerTransport();
   server.server.onclose = () => void shutdown('MCP connection closed');

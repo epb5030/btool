@@ -448,7 +448,12 @@ USAGE:
   btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>
   btool status
   btool stop
-  btool --mcp
+  btool --mcp [--standalone]
+
+MCP:
+  btool --mcp runs an MCP server on stdio. Its tools use the same daemon as the CLI (spawned if
+  needed), so both drive one browser session. A daemon the MCP server spawned is stopped when it
+  exits. --standalone (or BTOOL_MCP_STANDALONE=1) runs a private browser inside the MCP process.
 
 ENVIRONMENT:
   BTOOL_SWEEP_DIRS   Extra directories (separated like PATH) to clean of stale btool-* dirs on start

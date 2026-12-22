@@ -25,7 +25,8 @@ export declare class DaemonServer {
     /** Stop listening and remove the socket file; already-open connections can still be answered. */
     private releaseSocket;
     start(): Promise<void>;
-    private handleRequest;
+    /** Run one request against the browser engine. Errors come back as `{ success: false }`. */
+    handle(req: DaemonRequest): Promise<DaemonResponse>;
     /** Close the browser and remove the socket, without exiting. */
     cleanup(): Promise<void>;
     shutdown(): Promise<void>;
