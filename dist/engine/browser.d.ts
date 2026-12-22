@@ -19,6 +19,7 @@ export interface LaunchOptions {
     browser: BrowserType;
     headless?: boolean;
     profile?: string;
+    /** Remote debugging port. Omit (or 0) to let the browser pick a free one. */
     port?: number;
     /** Close an already-running browser first instead of refusing to start. */
     restart?: boolean;
@@ -36,6 +37,8 @@ export declare class BrowserEngine {
     private tempProfileDir;
     private resolvedProfile;
     activeBrowser: BrowserType | null;
+    /** The remote debugging port in use, once connected. */
+    debugPort: number | null;
     consoleLogs: Array<{
         level: string;
         text: string;
@@ -54,6 +57,13 @@ export declare class BrowserEngine {
     get isActive(): boolean;
     launch(options: LaunchOptions): Promise<void>;
     private doLaunch;
+    /**
+     * The WebSocket URL a browser prints on stderr once its remote agent listens:
+     * Firefox/Zen "WebDriver BiDi listening on ws://127.0.0.1:PORT",
+     * Chromium/Brave "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/ID".
+     */
+    static parseEndpoint(browser: BrowserType, line: string): string | null;
+    static isPortOpen(port: number): Promise<boolean>;
     private connectProtocol;
     private waitForPort;
     /**

@@ -103,6 +103,41 @@ describe('findBinary', () => {
   });
 });
 
+describe('debugging port', () => {
+  test('parseEndpoint reads the URL each browser prints when its remote agent listens', () => {
+    assert.strictEqual(
+      BrowserEngine.parseEndpoint('brave', 'DevTools listening on ws://127.0.0.1:41235/devtools/browser/ab-12'),
+      'ws://127.0.0.1:41235/devtools/browser/ab-12'
+    );
+    assert.strictEqual(BrowserEngine.parseEndpoint('firefox', 'WebDriver BiDi listening on ws://127.0.0.1:39001'), 'ws://127.0.0.1:39001');
+    assert.strictEqual(BrowserEngine.parseEndpoint('zen', '1700000000000\tRemoteAgent\tINFO\tWebDriver BiDi listening on ws://127.0.0.1:5'), 'ws://127.0.0.1:5');
+    assert.strictEqual(BrowserEngine.parseEndpoint('brave', 'WebDriver BiDi listening on ws://127.0.0.1:1'), null);
+    assert.strictEqual(BrowserEngine.parseEndpoint('firefox', 'some other output'), null);
+  });
+
+  test('a fixed port that is already taken is refused before launching anything', async () => {
+    const net = await import('node:net');
+    const blocker = net.createServer().listen(0, '127.0.0.1');
+    await new Promise((r) => blocker.once('listening', r));
+    const port = (blocker.address() as any).port;
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'btool-bin-test-'));
+    const savedPath = process.env.PATH;
+    try {
+      // If launch got as far as spawning, this marker would appear.
+      await fs.writeFile(path.join(dir, 'brave-browser'), `#!/bin/sh\ntouch ${dir}/spawned\nexit 1\n`, { mode: 0o755 });
+      process.env.PATH = `${dir}${path.delimiter}${savedPath}`;
+      const engine = new BrowserEngine();
+      await assert.rejects(engine.launch({ browser: 'brave', port }), new RegExp(`Port ${port} is already in use`));
+      await assert.rejects(fs.access(path.join(dir, 'spawned')));
+      assert.strictEqual(engine.isActive, false);
+    } finally {
+      process.env.PATH = savedPath;
+      blocker.close();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('launch failures', () => {
   test('a browser that exits during startup fails fast with its stderr and cleans up', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'btool-bin-test-'));

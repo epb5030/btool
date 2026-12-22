@@ -36,15 +36,15 @@ export function createMcpServer(backend) {
             browser: z.enum(['zen', 'firefox', 'brave']).default('zen').describe('Browser target to launch'),
             headless: z.boolean().default(true).describe('Whether to run headless'),
             profile: z.string().optional().describe('Profile name, or path to a profile directory (always cloned, never used in place)'),
-            port: z.number().optional().default(9222).describe('Remote debugging port'),
+            port: z.number().int().min(1).max(65535).optional().describe('Remote debugging port; omit to let the browser pick a free one'),
             restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing')
         },
         request: ({ browser, headless, profile, port, restart }) => ({ action: 'start', payload: { browser, headless, profile, port, restart } }),
-        result: (data, { browser, port }) => ({
+        result: (data, { browser }) => ({
             browser,
-            port,
+            port: data?.port,
             restarted: Boolean(data?.restarted),
-            message: `${data?.restarted ? 'Restarted' : 'Started'} ${browser} browser session on port ${port}`
+            message: `${data?.restarted ? 'Restarted' : 'Started'} ${browser} browser session on port ${data?.port}`
         })
     });
     register({

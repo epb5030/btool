@@ -27,7 +27,7 @@ export async function handleCLI(args) {
             let browser = 'zen';
             let headless = true;
             let profile;
-            let port = 9222;
+            let port; // default: the browser picks a free port
             let restart = false;
             for (let i = 1; i < args.length; i++) {
                 if (args[i] === '--browser' && args[i + 1]) {
@@ -66,7 +66,7 @@ export async function handleCLI(args) {
                 payload: { browser, headless, profile, port, restart }
             });
             if (res.success) {
-                console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless})`);
+                console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless}, debugging port: ${res.data?.port})`);
             }
             else {
                 console.error(`✗ Error: ${res.error}`);
@@ -370,7 +370,7 @@ export async function handleCLI(args) {
             }
             const res = await DaemonClient.send({ action: 'status' });
             if (res.success) {
-                console.log(`Active browser: ${res.data.activeBrowser || 'None'}`);
+                console.log(`Active browser: ${res.data.activeBrowser || 'None'}${res.data.port ? ` (debugging port ${res.data.port})` : ''}`);
                 if (res.data.pid)
                     console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
                 console.log(`Log: ${logPath()}`);
@@ -475,7 +475,7 @@ ENVIRONMENT:
 
 EXAMPLES:
   btool start --browser zen
-  btool start --browser zen --port 9223
+  btool start --browser zen --port 9223      (default: a free port the browser picks)
   btool navigate https://example.com
   btool snapshot
   btool eval "document.title"

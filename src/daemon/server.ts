@@ -127,10 +127,11 @@ export class DaemonServer {
     try {
       switch (req.action) {
         case 'start': {
-          const { browser = 'zen', headless = true, profile, port = 9222, restart = false } = req.payload || {};
+          const { browser = 'zen', headless = true, profile, port, restart = false } = req.payload || {};
           const restarted = restart && this.engine.isActive;
           await this.engine.launch({ browser, headless, profile, port, restart });
-          return { success: true, data: { browser, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser}` } };
+          const actualPort = this.engine.debugPort;
+          return { success: true, data: { browser, port: actualPort, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser} (debugging port ${actualPort})` } };
         }
         case 'navigate': {
           await this.engine.navigate(req.payload.url);
@@ -189,7 +190,7 @@ export class DaemonServer {
           return { success: true, data: res };
         }
         case 'status': {
-          return { success: true, data: { activeBrowser: this.engine.activeBrowser, pid: process.pid, socket: this.socket } };
+          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket } };
         }
         case 'wait-for': {
           const { selector, timeout = 30000 } = req.payload || {};

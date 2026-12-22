@@ -103,6 +103,8 @@ export class BrowserEngine {
     tempProfileDir = null;
     resolvedProfile = null;
     activeBrowser = null;
+    /** The remote debugging port in use, once connected. */
+    debugPort = null;
     consoleLogs = [];
     networkEvents = [];
     static BINARY_CANDIDATES = {
@@ -150,8 +152,12 @@ export class BrowserEngine {
         }
     }
     async doLaunch(options) {
-        const { browser, headless = false, profile, port = 9222 } = options;
+        const { browser, headless = false, profile, port = 0 } = options;
         const binary = BrowserEngine.findBinary(browser);
+        // A fixed port that something already listens on would connect us to the wrong browser.
+        if (port !== 0 && (await BrowserEngine.isPortOpen(port))) {
+            throw new Error(`Port ${port} is already in use (another browser or btool session?). Choose another --port, or omit it to pick a free one.`);
+        }
         this.activeBrowser = browser;
         this.resolvedProfile = await ProfileManager.resolveProfile(browser, profile);
         const profileDir = this.resolvedProfile.path;
@@ -181,10 +187,22 @@ export class BrowserEngine {
             detached: true
         });
         this.process = child;
-        // Keep the tail of stderr so launch failures can say why.
+        // Keep the tail of stderr so launch failures can say why, and watch it for the line where
+        // the browser reports its debugging endpoint (the only way to learn a port it picked itself).
         let stderrTail = '';
+        let partialLine = '';
+        let onEndpoint = () => { };
+        const endpoint = new Promise((resolve) => { onEndpoint = resolve; });
         child.stderr?.on('data', (d) => {
-            stderrTail = (stderrTail + d.toString()).slice(-4096);
+            const text = d.toString();
+            stderrTail = (stderrTail + text).slice(-4096);
+            const lines = (partialLine + text).split('\n');
+            partialLine = lines.pop() ?? '';
+            for (const line of lines) {
+                const url = BrowserEngine.parseEndpoint(browser, line);
+                if (url)
+                    onEndpoint(url);
+            }
         });
         // Reject as soon as the browser fails to spawn or exits during startup,
         // instead of waiting out the port timeout (or crashing on an unhandled 'error').
@@ -201,14 +219,46 @@ export class BrowserEngine {
         });
         startupFailure.catch(() => { }); // handled via Promise.race below
         try {
-            await Promise.race([this.connectProtocol(browser, port), startupFailure]);
+            await Promise.race([this.connectProtocol(browser, port, endpoint), startupFailure]);
         }
         finally {
             startupWatch.stop?.();
         }
     }
-    async connectProtocol(browser, port) {
-        await this.waitForPort(port, 15000);
+    /**
+     * The WebSocket URL a browser prints on stderr once its remote agent listens:
+     * Firefox/Zen "WebDriver BiDi listening on ws://127.0.0.1:PORT",
+     * Chromium/Brave "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/ID".
+     */
+    static parseEndpoint(browser, line) {
+        const re = browser === 'brave' ? /DevTools listening on (ws:\/\/\S+)/ : /WebDriver BiDi listening on (ws:\/\/\S+)/;
+        return re.exec(line)?.[1] ?? null;
+    }
+    static async isPortOpen(port) {
+        const net = await import('node:net');
+        return new Promise((resolve) => {
+            const socket = net.createConnection({ port, host: '127.0.0.1' });
+            socket.once('connect', () => { socket.destroy(); resolve(true); });
+            socket.once('error', () => { socket.destroy(); resolve(false); });
+        });
+    }
+    async connectProtocol(browser, port, endpoint) {
+        // With port 0 the browser picks a free port and reports it on stderr.
+        let reported = null;
+        if (port === 0) {
+            let timer;
+            reported = await Promise.race([
+                endpoint,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('Timed out waiting for the browser to report its remote debugging endpoint')), 15000);
+                })
+            ]).finally(() => clearTimeout(timer));
+            port = Number(new URL(reported).port);
+        }
+        else {
+            await this.waitForPort(port, 15000);
+        }
+        this.debugPort = port;
         if (browser === 'firefox' || browser === 'zen') {
             const bidiUrl = `ws://127.0.0.1:${port}/session`;
             this.bidi = new BiDiClient(bidiUrl);
@@ -250,7 +300,7 @@ export class BrowserEngine {
             }
         }
         else {
-            const wsUrl = await CDPClient.discoverWebSocketUrl(port);
+            const wsUrl = reported ?? (await CDPClient.discoverWebSocketUrl(port));
             this.cdp = new CDPClient(wsUrl);
             await this.cdp.connect();
             // The /json/version endpoint is browser-level; Page/Runtime/DOM only exist on a page session.
@@ -808,5 +858,6 @@ export class BrowserEngine {
         }
         this.currentContextId = null;
         this.activeBrowser = null;
+        this.debugPort = null;
     }
 }
