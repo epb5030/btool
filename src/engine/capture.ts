@@ -76,6 +76,11 @@ export class Capture {
     return copy;
   }
 
+  /** Requests started and not yet finished or failed. */
+  inFlight(): number {
+    return this.open.size;
+  }
+
   private addLog(entry: LogEntry): void {
     this.logs.push(entry);
     if (this.logs.length > MAX_ENTRIES) this.logs.shift();

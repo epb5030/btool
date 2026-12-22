@@ -53,6 +53,10 @@ export class Capture {
             this.network = this.network.filter((e) => e.state === 'pending');
         return copy;
     }
+    /** Requests started and not yet finished or failed. */
+    inFlight() {
+        return this.open.size;
+    }
     addLog(entry) {
         this.logs.push(entry);
         if (this.logs.length > MAX_ENTRIES)

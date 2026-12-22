@@ -263,20 +263,40 @@ export async function handleCLI(args: string[]): Promise<void> {
     }
 
     case 'wait': {
-      const selector = args[1];
       let timeoutMs = 30000;
-      for (let i = 2; i < args.length; i++) {
-        if ((args[i] === '--timeout' || args[i] === '-t') && args[i + 1]) {
-          timeoutMs = parseInt(args[++i], 10);
+      const cond: Record<string, string | number> = {};
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i];
+        if ((a === '--timeout' || a === '-t') && args[i + 1]) {
+          timeoutMs = parseMs(args[++i], '--timeout');
+        } else if (a === '--text' && args[i + 1] !== undefined) {
+          cond.text = args[++i];
+        } else if (a === '--url' && args[i + 1] !== undefined) {
+          cond.url = args[++i];
+        } else if (a === '--gone' && args[i + 1] !== undefined) {
+          cond.gone = args[++i];
+        } else if (a === '--network-idle') {
+          // Optional value: idle period in ms (default 500).
+          cond.networkIdleMs = args[i + 1] !== undefined && /^\d+$/.test(args[i + 1]) ? parseMs(args[++i], '--network-idle') : 500;
+        } else if (!a.startsWith('-') && cond.selector === undefined) {
+          cond.selector = a;
+        } else {
+          console.error(`✗ Error: unexpected argument '${a}'`);
+          process.exit(1);
         }
       }
-      if (!selector) {
-        console.error('Usage: btool wait <selector> [--timeout <ms>]');
+      if (Object.keys(cond).length !== 1) {
+        console.error('Usage: btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id> | --network-idle [ms]  [--timeout <ms>]');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'wait-for', payload: { selector, timeout: timeoutMs } }, timeoutMs + 30000);
+      const res = await DaemonClient.send({ action: 'wait-for', payload: { ...cond, timeout: timeoutMs } }, timeoutMs + 30000);
       if (res.success) {
-        console.log(`✓ Element found: ${selector}`);
+        const what = cond.selector !== undefined ? `Element found: ${cond.selector}`
+          : cond.gone !== undefined ? `Element gone: ${cond.gone}`
+          : cond.text !== undefined ? `Text found: ${JSON.stringify(cond.text)}`
+          : cond.url !== undefined ? `URL matched: ${res.data?.url}`
+          : `Network idle for ${cond.networkIdleMs}ms`;
+        console.log(`✓ ${what} (after ${res.data?.waitedMs}ms)`);
       } else {
         console.error(`✗ Error: ${res.error}`);
         process.exit(1);
@@ -461,7 +481,8 @@ USAGE:
   btool logs [--errors] [--clear]
   btool network [--failed] [--clear]
   btool click <selector|id> [--wait-for <ms>]
-  btool wait <selector|id> [--timeout <ms>]
+  btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id>
+             | --network-idle [ms]   [--timeout <ms>]
   btool fill <selector|id> <value>
   btool eval <expression>
   btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>
@@ -490,6 +511,10 @@ EXAMPLES:
   btool exec --timeout 5000 -- make test
   btool click "button.submit" --wait-for 2000
   btool wait "[data-btool-id=\"1\"]" --timeout 10000
+  btool wait --text "Welcome back"
+  btool wait --url "/dashboard/"
+  btool wait --gone .spinner
+  btool wait --network-idle 1000
   btool stop
 `);
 }

@@ -3,6 +3,18 @@ import { Capture, LogEntry, NetworkEvent } from './capture.js';
 export declare function describeBiDiException(details: any): string;
 export declare function describeCDPException(details: any): string;
 export type BrowserType = 'zen' | 'firefox' | 'brave';
+export interface WaitCondition {
+    selector?: string;
+    gone?: string;
+    text?: string;
+    url?: string;
+    networkIdleMs?: number;
+}
+export interface WaitResult {
+    condition: keyof WaitCondition;
+    waitedMs: number;
+    url?: string;
+}
 export interface ScreenshotOptions {
     /** The whole scrollable document, not just the viewport. */
     fullPage?: boolean;
@@ -76,6 +88,19 @@ export declare class BrowserEngine {
     }): Promise<any>;
     click(target: string, waitForMs?: number): Promise<void>;
     waitForSelector(selector: string, timeoutMs?: number): Promise<void>;
+    /**
+     * Wait until a condition holds, polling from here rather than inside the page, so the wait
+     * survives navigations (a promise inside the page dies with it). Exactly one condition:
+     * - selector: an element matches (CSS or btool ID);
+     * - gone: no element matches (e.g. a spinner went away);
+     * - text: the page's visible text contains this string;
+     * - url: the URL contains this string, or matches it as a /regex/flags;
+     * - networkIdleMs: no request has been in flight for this many ms.
+     */
+    waitFor(condition: WaitCondition, timeoutMs?: number, pollMs?: number): Promise<WaitResult>;
+    /** "/re/flags" is a regex; anything else matches as a substring. */
+    static urlMatcher(pattern: string): (url: string) => boolean;
+    private static waitCheckScript;
     /**
      * Set the value of an input, textarea, select, checkbox/radio or contenteditable element
      * the way a user would, so framework-controlled fields (React, Vue, ...) see the change:

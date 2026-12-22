@@ -74,6 +74,23 @@ function resolveOnPath(name: string): string | null {
 
 export type BrowserType = 'zen' | 'firefox' | 'brave';
 
+export interface WaitCondition {
+  selector?: string;
+  gone?: string;
+  text?: string;
+  url?: string;
+  networkIdleMs?: number;
+}
+
+export interface WaitResult {
+  condition: keyof WaitCondition;
+  waitedMs: number;
+  url?: string;
+}
+
+/** A wait that can't succeed by retrying (e.g. an invalid selector). */
+class WaitAbort extends Error {}
+
 export interface ScreenshotOptions {
   /** The whole scrollable document, not just the viewport. */
   fullPage?: boolean;
@@ -468,34 +485,93 @@ export class BrowserEngine {
   }
 
   async waitForSelector(selector: string, timeoutMs = 30000): Promise<void> {
-    const script = `
-      (() => {
-        return new Promise((resolve) => {
-          const selector = ${JSON.stringify(selector)};
-          const start = Date.now();
-          const timeout = ${timeoutMs};
+    await this.waitFor({ selector }, timeoutMs);
+  }
 
-          const check = () => {
-            const el = document.querySelector(selector);
-            if (el) {
-              resolve({ found: true, selector });
-              return;
-            }
-            if (Date.now() - start > timeout) {
-              resolve({ found: false, selector, timedOut: true });
-              return;
-            }
-            requestAnimationFrame(check);
-          };
-          check();
-        });
-      })()
-    `;
-    // Allow the in-page timeout to fire before the protocol request times out.
-    const result = await this.evaluate(script, { timeoutMs: timeoutMs + 10000 });
-    if (!result || !result.found) {
-      throw new Error(`Timeout waiting for selector: ${selector}`);
+  /**
+   * Wait until a condition holds, polling from here rather than inside the page, so the wait
+   * survives navigations (a promise inside the page dies with it). Exactly one condition:
+   * - selector: an element matches (CSS or btool ID);
+   * - gone: no element matches (e.g. a spinner went away);
+   * - text: the page's visible text contains this string;
+   * - url: the URL contains this string, or matches it as a /regex/flags;
+   * - networkIdleMs: no request has been in flight for this many ms.
+   */
+  async waitFor(condition: WaitCondition, timeoutMs = 30000, pollMs = 100): Promise<WaitResult> {
+    const kinds = (['selector', 'gone', 'text', 'url', 'networkIdleMs'] as const).filter((k) => condition[k] !== undefined);
+    if (kinds.length !== 1) {
+      throw new Error('Wait for exactly one of: selector, gone, text, url, networkIdleMs');
     }
+    const kind = kinds[0];
+    const started = Date.now();
+    const deadline = started + timeoutMs;
+    let lastError: string | null = null;
+    let detail: any = null;
+
+    let idleSince: number | null = null;
+    const urlRegex = kind === 'url' ? BrowserEngine.urlMatcher(condition.url!) : null;
+
+    while (true) {
+      let met = false;
+      if (kind === 'networkIdleMs') {
+        if (!this.isActive) throw new Error('No active browser connection');
+        const inFlight = this.capture.inFlight();
+        if (inFlight > 0) idleSince = null;
+        else idleSince ??= Date.now();
+        met = idleSince !== null && Date.now() - idleSince >= condition.networkIdleMs!;
+        detail = { inFlight };
+      } else {
+        try {
+          detail = await this.evaluate(BrowserEngine.waitCheckScript(kind, condition), { timeoutMs: 5000 });
+          if (detail?.invalid) throw new WaitAbort(detail.invalid);
+          met = kind === 'url' ? urlRegex!(String(detail?.url ?? '')) : Boolean(detail?.met);
+          lastError = null;
+        } catch (err: any) {
+          if (err instanceof WaitAbort || /No active browser connection/.test(err?.message)) throw new Error(err.message);
+          // Most likely mid-navigation (the page's context went away); try again.
+          lastError = err?.message || String(err);
+        }
+      }
+      if (met) return { condition: kind, waitedMs: Date.now() - started, ...(detail?.url ? { url: detail.url } : {}) };
+      if (Date.now() >= deadline) {
+        const what = kind === 'networkIdleMs' ? `the network to be idle for ${condition.networkIdleMs}ms (${detail?.inFlight ?? '?'} requests still in flight)`
+          : kind === 'url' ? `the URL to match ${condition.url} (it is ${detail?.url ?? 'unknown'})`
+          : kind === 'text' ? `text ${JSON.stringify(condition.text)}`
+          : kind === 'gone' ? `${condition.gone} to disappear`
+          : `selector: ${condition.selector}`;
+        throw new Error(`Timeout after ${timeoutMs}ms waiting for ${what}${lastError ? ` (last error: ${lastError})` : ''}`);
+      }
+      await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+    }
+  }
+
+  /** "/re/flags" is a regex; anything else matches as a substring. */
+  static urlMatcher(pattern: string): (url: string) => boolean {
+    const m = /^\/(.+)\/([a-z]*)$/.exec(pattern);
+    if (m) {
+      let re: RegExp;
+      try {
+        re = new RegExp(m[1], m[2]);
+      } catch (err: any) {
+        throw new Error(`Invalid URL regex ${pattern}: ${err.message}`);
+      }
+      return (url) => re.test(url);
+    }
+    return (url) => url.includes(pattern);
+  }
+
+  private static waitCheckScript(kind: 'selector' | 'gone' | 'text' | 'url', c: WaitCondition): string {
+    if (kind === 'url') return '({ url: location.href })';
+    if (kind === 'text') {
+      return `(() => ({ met: !!document.body && document.body.innerText.includes(${JSON.stringify(c.text)}), url: location.href }))()`;
+    }
+    const sel = toSelector(kind === 'gone' ? c.gone! : c.selector!);
+    return `(() => {
+      let el;
+      try { el = document.querySelector(${JSON.stringify(sel)}); }
+      catch (e) { return { invalid: "Invalid selector " + ${JSON.stringify(sel)} + ": " + e.message }; }
+      return { met: ${kind === 'gone' ? '!el' : '!!el'}, url: location.href };
+    })()`;
   }
 
   /**

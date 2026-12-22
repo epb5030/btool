@@ -289,3 +289,79 @@ describe('screenshot', () => {
     await fs.rm(path.dirname(file), { recursive: true });
   });
 });
+
+describe('waitFor', () => {
+  /** A CDP engine whose evaluate answers come from `answers` in turn (Errors are thrown). */
+  function engineAnswering(answers: any[]): { engine: BrowserEngine; calls: string[] } {
+    const engine = new BrowserEngine();
+    const calls: string[] = [];
+    (engine as any).cdp = {
+      send: async (_m: string, p: any) => {
+        calls.push(p.expression);
+        const a = answers.length > 1 ? answers.shift() : answers[0];
+        if (a instanceof Error) throw a;
+        return { result: { type: 'object', value: a } };
+      }
+    };
+    return { engine, calls };
+  }
+
+  test('needs exactly one condition', async () => {
+    const { engine } = engineAnswering([{}]);
+    await assert.rejects(engine.waitFor({}, 100), /exactly one of/);
+    await assert.rejects(engine.waitFor({ text: 'a', url: 'b' }, 100), /exactly one of/);
+  });
+
+  test('keeps polling through a navigation (context destroyed) until the URL matches', async () => {
+    const { engine } = engineAnswering([
+      { url: 'https://a/login' },
+      new Error('Execution context was destroyed'),
+      { url: 'https://a/dashboard?x=1' }
+    ]);
+    const res = await engine.waitFor({ url: '/dashboard' }, 2000, 5);
+    assert.strictEqual(res.condition, 'url');
+    assert.strictEqual(res.url, 'https://a/dashboard?x=1');
+  });
+
+  test('gone, text and element IDs', async () => {
+    const gone = engineAnswering([{ met: false }, { met: true }]);
+    assert.strictEqual((await gone.engine.waitFor({ gone: '7' }, 2000, 5)).condition, 'gone');
+    assert.match(gone.calls[0], /data-btool-id=\\"7\\"/);
+    assert.match(gone.calls[0], /met: !el/);
+    const text = engineAnswering([{ met: true }]);
+    await text.engine.waitFor({ text: 'Welcome "back"' }, 1000);
+    assert.match(text.calls[0], /innerText\.includes\("Welcome \\"back\\""\)/);
+  });
+
+  test('an invalid selector fails at once instead of polling until the timeout', async () => {
+    const { engine } = engineAnswering([{ invalid: 'Invalid selector ##: not valid' }]);
+    const start = Date.now();
+    await assert.rejects(engine.waitFor({ selector: '##' }, 5000), /Invalid selector ##/);
+    assert.ok(Date.now() - start < 1000);
+  });
+
+  test('a timeout says what it waited for and the last error', async () => {
+    const { engine } = engineAnswering([new Error('Execution context was destroyed')]);
+    await assert.rejects(engine.waitFor({ text: 'Done' }, 50, 10), /Timeout after 50ms waiting for text "Done" \(last error: .*context was destroyed/);
+    const url = engineAnswering([{ url: 'https://a/' }]);
+    await assert.rejects(url.engine.waitFor({ url: '/^https:\\/\\/b/' }, 30, 10), /match \/\^https:\\\/\\\/b\/ \(it is https:\/\/a\/\)/);
+  });
+
+  test('network idle waits for in-flight requests to finish, then for the quiet period', async () => {
+    const { engine } = engineAnswering([{}]);
+    engine.capture.onCDP('Network.requestWillBeSent', { requestId: 'r', request: { method: 'GET', url: 'u' } });
+    setTimeout(() => engine.capture.onCDP('Network.loadingFinished', { requestId: 'r' }), 60);
+    const start = Date.now();
+    await engine.waitFor({ networkIdleMs: 50 }, 2000, 5);
+    assert.ok(Date.now() - start >= 105, `waited ${Date.now() - start}ms`);
+    engine.capture.onCDP('Network.requestWillBeSent', { requestId: 's', request: { method: 'GET', url: 'u' } });
+    await assert.rejects(engine.waitFor({ networkIdleMs: 10 }, 40, 5), /1 requests still in flight/);
+  });
+
+  test('urlMatcher: substrings, and /regex/flags', () => {
+    assert.strictEqual(BrowserEngine.urlMatcher('/dash')('https://a/dashboard'), true);
+    assert.strictEqual(BrowserEngine.urlMatcher('/DASH/i')('https://a/dashboard'), true);
+    assert.strictEqual(BrowserEngine.urlMatcher('/^http:/')('https://a/'), false);
+    assert.throws(() => BrowserEngine.urlMatcher('/(/'), /Invalid URL regex/);
+  });
+});

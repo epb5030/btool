@@ -37,6 +37,8 @@ export declare class Capture {
     getLogs(clear?: boolean): LogEntry[];
     /** Clearing drops finished requests; requests still in flight stay so their completion lands. */
     getNetwork(clear?: boolean): NetworkEvent[];
+    /** Requests started and not yet finished or failed. */
+    inFlight(): number;
     private addLog;
     private startRequest;
     private finish;

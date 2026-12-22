@@ -251,17 +251,26 @@ export function createMcpServer(backend: Backend): McpServer {
 
   register({
     name: 'browser_wait_for',
-    description: 'Wait for an element matching a CSS selector to appear in the DOM',
+    description: 'Wait for one condition: an element appears (selector), disappears (gone), text appears, the URL matches, or the network goes idle. Survives navigations.',
     shape: {
-      selector: z.string().describe('CSS selector to wait for'),
+      selector: z.string().optional().describe('Wait until an element matches this CSS selector or element ID'),
+      gone: z.string().optional().describe('Wait until no element matches this CSS selector or element ID (e.g. a spinner)'),
+      text: z.string().optional().describe('Wait until the page\'s visible text contains this'),
+      url: z.string().optional().describe('Wait until the URL contains this, or matches it as /regex/flags'),
+      networkIdleMs: z.number().int().min(0).optional().describe('Wait until no request has been in flight for this many ms'),
       timeoutMs: z.number().optional().default(30000).describe('Maximum time to wait in milliseconds')
     },
-    request: ({ selector, timeoutMs }) => ({
+    request: ({ selector, gone, text, url, networkIdleMs, timeoutMs }) => ({
       action: 'wait-for',
-      payload: { selector, timeout: timeoutMs },
+      payload: { selector, gone, text, url, networkIdleMs, timeout: timeoutMs },
       timeoutMs: (timeoutMs ?? 30000) + 30000
     }),
-    result: (_data, { selector, timeoutMs }) => ({ selector, timeoutMs, message: `Element found: ${selector}` })
+    result: (data, args) => ({
+      condition: data?.condition,
+      waitedMs: data?.waitedMs,
+      ...(data?.url ? { url: data.url } : {}),
+      message: args.selector !== undefined ? `Element found: ${args.selector}` : `Condition met: ${data?.condition}`
+    })
   });
 
   return server;
