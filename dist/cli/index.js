@@ -144,7 +144,7 @@ export async function handleCLI(args) {
                 else {
                     console.log(`=== Interactive Elements (${items.length}) ===`);
                     for (const item of items) {
-                        const extra = item.href ? ` -> ${item.href}` : '';
+                        const extra = (item.href ? ` -> ${item.href}` : '') + (item.where ? ` (in ${item.where})` : '');
                         console.log(`[${item.id}] <${item.type}> "${item.text}"${extra}`);
                     }
                 }

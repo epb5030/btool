@@ -138,13 +138,13 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'tags': {
       const res = await DaemonClient.send({ action: 'elements' });
       if (res.success) {
-        const items = res.data as Array<{ id: number; type: string; text: string; href?: string }>;
+        const items = res.data as Array<{ id: number; type: string; text: string; href?: string; where?: string }>;
         if (items.length === 0) {
           console.log('No visible interactive elements found.');
         } else {
           console.log(`=== Interactive Elements (${items.length}) ===`);
           for (const item of items) {
-            const extra = item.href ? ` -> ${item.href}` : '';
+            const extra = (item.href ? ` -> ${item.href}` : '') + (item.where ? ` (in ${item.where})` : '');
             console.log(`[${item.id}] <${item.type}> "${item.text}"${extra}`);
           }
         }
