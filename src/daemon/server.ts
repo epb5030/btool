@@ -1,14 +1,14 @@
 import * as net from 'node:net';
 import * as fs from 'node:fs';
-import * as path from 'node:path';
-import * as os from 'node:os';
-import { BrowserEngine, BrowserType } from '../engine/browser.js';
+import { BrowserEngine } from '../engine/browser.js';
 import { ShellRunner } from '../engine/shell.js';
+import { socketPath } from './paths.js';
+import { probeDaemon } from './client.js';
 
-export const SOCKET_PATH = path.join(os.homedir(), '.btool.sock');
+export { socketPath };
 
 export interface DaemonRequest {
-  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for';
+  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for';
   payload?: any;
 }
 
@@ -18,28 +18,69 @@ export interface DaemonResponse {
   error?: string;
 }
 
+export interface DaemonServerOptions {
+  /** Socket to listen on. Default: socketPath() (BTOOL_SOCKET or ~/.btool.sock). */
+  socket?: string;
+  /** One line per event. The spawned daemon's stderr goes to its log file. */
+  log?: (msg: string) => void;
+}
+
+/**
+ * An error message as the daemon log records it: its first line, with quoted text (which can be
+ * a value typed into a field, page text or a script) replaced by "…", URLs cut to their origin,
+ * and capped in length.
+ */
+export function redactError(error: unknown): string {
+  const line = String(error ?? '').split('\n')[0];
+  // A page script's exception message is page or script text: keep only its type.
+  const script = /^(Page script error: )(?:(?:Uncaught )?([A-Za-z]*Error|DOMException)\b)?/.exec(line);
+  if (script) return `${script[1]}${script[2] ?? 'exception'}: …`;
+  const redacted = line
+    .replace(/"(?:[^"\\]|\\.)*"/g, '"…"')
+    // Single quotes only as quotes, not apostrophes ("isn't", "it's").
+    .replace(/(?<![\p{L}\p{N}])'(?:[^'\\]|\\.)*'(?![\p{L}\p{N}])/gu, "'…'")
+    .replace(/`(?:[^`\\]|\\.)*`/g, '`…`')
+    // A URL's path and query can carry tokens (e.g. "Navigation to <url> failed"): keep the origin only
+    // (no user:password@ either).
+    .replace(/\b([a-z][a-z0-9+.-]*:\/\/)(?:[^\s/?#@]*@)?([^\s/?#@]+)\S*/gi, '$1$2/…');
+  return redacted.length > 200 ? `${redacted.slice(0, 199)}…` : redacted;
+}
+
 export class DaemonServer {
   private engine = new BrowserEngine();
   private server: net.Server | null = null;
   private stopping = false;
+  private readonly socket: string;
+  private readonly log: (msg: string) => void;
+
+  constructor(options: DaemonServerOptions = {}) {
+    this.socket = options.socket ?? socketPath();
+    this.log = options.log ?? (() => {});
+  }
 
   /** Stop listening and remove the socket file; already-open connections can still be answered. */
   private releaseSocket(): void {
-    if (this.server) {
-      this.server.close();
-      this.server = null;
-    }
+    // Only a server that listened owns the socket file. An in-process server (MCP --standalone)
+    // must not remove the shared daemon's socket.
+    if (!this.server) return;
+    this.server.close();
+    this.server = null;
     try {
-      fs.unlinkSync(SOCKET_PATH);
+      fs.unlinkSync(this.socket);
     } catch {
       // already gone
     }
   }
 
   async start(): Promise<void> {
-    if (fs.existsSync(SOCKET_PATH)) {
+    // Never take over a socket another daemon is still answering on; only clear a stale one.
+    const state = await probeDaemon(this.socket);
+    if (state === 'running' || state === 'unresponsive') {
+      throw new Error(`Another btool daemon is already listening on ${this.socket}`);
+    }
+    if (state === 'stale') {
       try {
-        fs.unlinkSync(SOCKET_PATH);
+        fs.unlinkSync(this.socket);
       } catch {
         // ignore
       }
@@ -67,7 +108,9 @@ export class DaemonServer {
               this.stopping = true;
               this.releaseSocket();
             }
-            const res = await this.handleRequest(req);
+            const started = Date.now();
+            const res = await this.handle(req);
+            if (req.action !== 'status') this.log(`${req.action} ${res.success ? 'ok' : `failed: ${redactError(res.error)}`} (${Date.now() - started}ms)`);
             socket.write(JSON.stringify(res) + '\n', () => {
               if (req.action === 'stop') void this.shutdown();
             });
@@ -78,21 +121,38 @@ export class DaemonServer {
       });
     });
 
-    return new Promise((resolve) => {
-      this.server!.listen(SOCKET_PATH, () => {
-        resolve();
+    // The daemon runs `exec` (arbitrary shell commands), so only this user may connect,
+    // whatever the umask. The socket file is created inside listen(), so a umask of 0177
+    // set around that call makes it 0600 from the start; chmod afterwards as a backstop.
+    await new Promise<void>((resolve, reject) => {
+      this.server!.once('error', (err) => {
+        this.server = null; // never listened, so the socket file (if any) isn't ours to remove
+        reject(err);
       });
+      const previous = process.umask(0o177);
+      try {
+        this.server!.listen(this.socket, () => {
+          this.server!.removeAllListeners('error');
+          resolve();
+        });
+      } finally {
+        process.umask(previous);
+      }
     });
+    fs.chmodSync(this.socket, 0o600);
+    this.log(`listening on ${this.socket} (pid ${process.pid})`);
   }
 
-  private async handleRequest(req: DaemonRequest): Promise<DaemonResponse> {
+  /** Run one request against the browser engine. Errors come back as `{ success: false }`. */
+  async handle(req: DaemonRequest): Promise<DaemonResponse> {
     try {
       switch (req.action) {
         case 'start': {
-          const { browser = 'zen', headless = true, profile, port = 9222, restart = false } = req.payload || {};
+          const { browser = 'zen', headless = true, profile, port, restart = false } = req.payload || {};
           const restarted = restart && this.engine.isActive;
           await this.engine.launch({ browser, headless, profile, port, restart });
-          return { success: true, data: { browser, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser}` } };
+          const actualPort = this.engine.debugPort;
+          return { success: true, data: { browser, port: actualPort, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser} (debugging port ${actualPort})` } };
         }
         case 'navigate': {
           await this.engine.navigate(req.payload.url);
@@ -104,20 +164,72 @@ export class DaemonServer {
         }
         case 'click': {
           const waitForMs = Number(req.payload.waitForMs) || 0;
-          await this.engine.click(req.payload.selector, waitForMs);
-          return { success: true, data: { clicked: req.payload.selector, waitForMs } };
+          const { method, button, clickCount, force } = req.payload;
+          await this.engine.click(req.payload.selector, waitForMs, { method, button, clickCount, force });
+          return { success: true, data: { clicked: req.payload.selector, waitForMs, method: method ?? 'mouse' } };
+        }
+        case 'tabs': {
+          return { success: true, data: { tabs: await this.engine.listTabs(), followPopups: this.engine.followPopups } };
+        }
+        case 'tab': {
+          const { op, ref, url, follow } = req.payload || {};
+          switch (op) {
+            case 'switch':
+              if (ref === undefined) return { success: false, error: 'tab switch needs a tab number or id' };
+              return { success: true, data: { current: await this.engine.switchTab(ref) } };
+            case 'new':
+              return { success: true, data: { current: await this.engine.newTab(url) } };
+            case 'close':
+              return { success: true, data: await this.engine.closeTab(ref) };
+            case 'follow':
+              this.engine.followPopups = Boolean(follow);
+              return { success: true, data: { followPopups: this.engine.followPopups } };
+            default:
+              return { success: false, error: `Unknown tab operation '${op}'. Use switch, new, close or follow.` };
+          }
+        }
+        case 'hover': {
+          await this.engine.hover(req.payload.selector, { force: req.payload.force });
+          return { success: true, data: { hovered: req.payload.selector } };
+        }
+        case 'type': {
+          const { selector, text, clear, delayMs } = req.payload || {};
+          if (typeof text !== 'string') return { success: false, error: 'type needs text' };
+          const res = await this.engine.type(selector ?? null, text, { clear, delayMs });
+          return { success: true, data: { typed: text.length, selector, ...res } };
+        }
+        case 'press': {
+          const { key, selector } = req.payload || {};
+          if (!key) return { success: false, error: 'press needs a key' };
+          await this.engine.press(key, selector);
+          return { success: true, data: { pressed: key } };
+        }
+        case 'select': {
+          const { selector, values } = req.payload || {};
+          const res = await this.engine.select(selector, Array.isArray(values) ? values : [values]);
+          return { success: true, data: res };
+        }
+        case 'scroll': {
+          const res = await this.engine.scroll(req.payload || {});
+          return { success: true, data: res };
         }
         case 'fill': {
           const result = await this.engine.fill(req.payload.selector, req.payload.value);
           return { success: true, data: { filled: req.payload.selector, ...result } };
         }
         case 'snapshot': {
+          if (req.payload?.a11y) {
+            const { tree, ...rest } = await this.engine.getA11ySnapshot();
+            return { success: true, data: req.payload?.json ? { ...rest, tree } : rest };
+          }
           const data = await this.engine.getSnapshot();
           return { success: true, data };
         }
         case 'screenshot': {
-          const res = await this.engine.captureScreenshot(req.payload?.path);
-          return { success: true, data: res };
+          const { path: target, fullPage, selector, includeData } = req.payload || {};
+          const { base64, ...shot } = await this.engine.captureScreenshot(target, { fullPage, selector });
+          // The image is already on disk; only send it back when asked (MCP shows it inline).
+          return { success: true, data: includeData ? { ...shot, base64 } : shot };
         }
         case 'elements': {
           const items = await this.engine.tagElements();
@@ -136,11 +248,11 @@ export class DaemonServer {
           return { success: true, data: { loaded: count } };
         }
         case 'logs': {
-          const logs = this.engine.getLogs(Boolean(req.payload?.clear));
+          const logs = this.engine.getLogs(Boolean(req.payload?.clear), Boolean(req.payload?.errorsOnly));
           return { success: true, data: logs };
         }
         case 'network': {
-          const events = this.engine.getNetwork(Boolean(req.payload?.clear));
+          const events = this.engine.getNetwork(Boolean(req.payload?.clear), Boolean(req.payload?.failedOnly));
           return { success: true, data: events };
         }
         case 'exec': {
@@ -149,15 +261,12 @@ export class DaemonServer {
           return { success: true, data: res };
         }
         case 'status': {
-          return { success: true, data: { activeBrowser: this.engine.activeBrowser } };
+          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket } };
         }
         case 'wait-for': {
-          const { selector, timeout = 30000 } = req.payload || {};
-          if (!selector) {
-            return { success: false, error: 'wait-for requires selector in payload' };
-          }
-          await this.engine.waitForSelector(selector, timeout);
-          return { success: true, data: { selector, waited: true } };
+          const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
+          const result = await this.engine.waitFor({ selector, gone, text, url, networkIdleMs }, timeout);
+          return { success: true, data: { ...result, selector, waited: true } };
         }
         case 'stop': {
           await this.engine.close();

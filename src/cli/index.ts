@@ -1,12 +1,46 @@
-import { spawn } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
+import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS, rotateLogIfLarge } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
+import { logPath, socketPath } from '../daemon/paths.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
-import { sweepStaleDirs } from '../engine/sweep.js';
+
+/** A timestamped line on stderr, which the spawned daemon sends to its log file. */
+function daemonLog(msg: string): void {
+  process.stderr.write(`${new Date().toISOString()} ${msg}\n`);
+  // The daemon's stderr is the log file: keep it from growing without limit while it runs.
+  rotateLogIfLarge(logPath());
+}
+
+/** The flags that take a value, per command (only these are parsed as flags there). */
+const VALUE_FLAGS: Record<string, string[]> = {
+  start: ['--browser', '--profile', '--port'],
+  screenshot: ['-o', '--output', '--selector', '-s'],
+  click: ['--wait-for', '-w'],
+  type: ['--delay'],
+  press: ['--on'],
+  wait: ['--timeout', '-t', '--text', '--url', '--gone']
+  // not exec: its options come before the command, so a trailing -t is the command's own flag
+};
+
+/**
+ * The value flag left without a value at the end of the line, if any. Only the command's own
+ * flags count, so text that looks like a flag (type '#q' -t) is still text.
+ */
+export function flagMissingValue(args: string[]): string | undefined {
+  // Own keys only: `btool toString x` must reach "Unknown command", not Object.prototype.toString.
+  const flags = Object.prototype.hasOwnProperty.call(VALUE_FLAGS, args[0]) ? VALUE_FLAGS[args[0]] : undefined;
+  const last = args[args.length - 1];
+  return flags && args.length > 1 && flags.includes(last) ? last : undefined;
+}
 
 export async function handleCLI(args: string[]): Promise<void> {
   const command = args[0];
+  const missing = flagMissingValue(args);
+  if (missing) {
+    console.error(`✗ ${missing} needs a value`);
+    process.exit(1);
+  }
 
   if (!command || command === '--help' || command === '-h') {
     printHelp();
@@ -15,9 +49,9 @@ export async function handleCLI(args: string[]): Promise<void> {
 
   // Internal daemon runner
   if (command === '__daemon__') {
-    const server = new DaemonServer();
+    const server = new DaemonServer({ log: daemonLog });
     // Close the browser on SIGTERM/SIGINT/SIGHUP or a crash. No stdin watch: the daemon's stdin is /dev/null.
-    installShutdownHandlers({ cleanup: () => server.cleanup() });
+    installShutdownHandlers({ cleanup: () => server.cleanup(), log: daemonLog });
     await server.start();
     return;
   }
@@ -27,7 +61,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       let browser = 'zen';
       let headless = true;
       let profile: string | undefined;
-      let port = 9222;
+      let port: number | undefined; // default: the browser picks a free port
       let restart = false;
 
       for (let i = 1; i < args.length; i++) {
@@ -50,23 +84,12 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       }
 
-      if (!DaemonClient.isRunning()) {
-        // A live daemon may still be using an old profile.
-        await sweepStaleDirs({ log: (msg) => console.log(msg) });
-
-        // Spawn background daemon process
-        const binPath = process.argv[1];
-        const child = spawn(process.execPath, [binPath, '__daemon__'], {
-          detached: true,
-          stdio: 'ignore'
-        });
-        child.unref();
-
-        // Wait for daemon socket
-        let retries = 20;
-        while (retries-- > 0 && !DaemonClient.isRunning()) {
-          await new Promise((r) => setTimeout(r, 100));
-        }
+      try {
+        // Spawns the daemon if needed, recovering from a stale socket left by a crashed one.
+        await DaemonClient.ensureRunning({ log: (msg) => console.log(msg) });
+      } catch (err: any) {
+        console.error(`✗ Error: ${err.message}`);
+        process.exit(1);
       }
 
       const res = await DaemonClient.send({
@@ -75,7 +98,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       });
 
       if (res.success) {
-        console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless})`);
+        console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless}, debugging port: ${res.data?.port})`);
       } else {
         console.error(`✗ Error: ${res.error}`);
         process.exit(1);
@@ -100,12 +123,18 @@ export async function handleCLI(args: string[]): Promise<void> {
     }
 
     case 'snapshot': {
-      const res = await DaemonClient.send({ action: 'snapshot' });
+      const a11y = args.includes('--a11y');
+      const json = args.includes('--json');
+      const res = await DaemonClient.send({ action: 'snapshot', payload: { a11y, json } });
       if (res.success) {
-        const { title, url, content } = res.data;
-        console.log(`=== ${title} ===`);
-        console.log(`URL: ${url}\n`);
-        console.log(content);
+        if (json) {
+          console.log(JSON.stringify(res.data, null, 2));
+        } else {
+          const { title, url } = res.data;
+          console.log(`=== ${title} ===`);
+          console.log(`URL: ${url}\n`);
+          console.log(a11y ? res.data.text : res.data.content);
+        }
       } else {
         console.error(`✗ Error: ${res.error}`);
         process.exit(1);
@@ -115,17 +144,24 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'screenshot': {
       let targetPath: string | undefined;
+      let fullPage = false;
+      let selector: string | undefined;
       for (let i = 1; i < args.length; i++) {
         if ((args[i] === '-o' || args[i] === '--output') && args[i + 1]) {
           targetPath = args[++i];
+        } else if (args[i] === '--full-page' || args[i] === '-f') {
+          fullPage = true;
+        } else if ((args[i] === '--selector' || args[i] === '-s') && args[i + 1]) {
+          selector = args[++i];
         } else if (!args[i].startsWith('-')) {
           targetPath = args[i];
         }
       }
 
-      const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath } });
+      const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
       if (res.success) {
-        console.log(`✓ Screenshot saved: ${res.data.path}`);
+        const size = res.data.width ? ` (${res.data.width}x${res.data.height})` : '';
+        console.log(`✓ Screenshot saved: ${res.data.path}${size}`);
       } else {
         console.error(`✗ Error: ${res.error}`);
         process.exit(1);
@@ -137,13 +173,13 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'tags': {
       const res = await DaemonClient.send({ action: 'elements' });
       if (res.success) {
-        const items = res.data as Array<{ id: number; type: string; text: string; href?: string }>;
+        const items = res.data as Array<{ id: number; type: string; text: string; href?: string; where?: string }>;
         if (items.length === 0) {
           console.log('No visible interactive elements found.');
         } else {
           console.log(`=== Interactive Elements (${items.length}) ===`);
           for (const item of items) {
-            const extra = item.href ? ` -> ${item.href}` : '';
+            const extra = (item.href ? ` -> ${item.href}` : '') + (item.where ? ` (in ${item.where})` : '');
             console.log(`[${item.id}] <${item.type}> "${item.text}"${extra}`);
           }
         }
@@ -166,7 +202,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       } else if (sub === 'save') {
         const targetPath = args[2] || 'cookies.json';
-        const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: targetPath } });
+        const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
         if (res.success) {
           console.log(`✓ Cookies saved to: ${res.data.path}`);
         } else {
@@ -179,7 +215,7 @@ export async function handleCLI(args: string[]): Promise<void> {
           console.error('Usage: btool cookies load <path>');
           process.exit(1);
         }
-        const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: sourcePath } });
+        const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
         if (res.success) {
           console.log(`✓ Loaded ${res.data.loaded} cookies.`);
         } else {
@@ -195,15 +231,17 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'logs': {
       const clear = args.includes('--clear');
-      const res = await DaemonClient.send({ action: 'logs', payload: { clear } });
+      const errorsOnly = args.includes('--errors');
+      const res = await DaemonClient.send({ action: 'logs', payload: { clear, errorsOnly } });
       if (res.success) {
-        const logs = res.data as Array<{ level: string; text: string; timestamp: number }>;
+        let logs = res.data as Array<{ level: string; text: string; timestamp: number; type?: string; url?: string }>;
         if (logs.length === 0) {
-          console.log('No console logs recorded.');
+          console.log(errorsOnly ? 'No errors recorded.' : 'No console logs recorded.');
         } else {
           for (const log of logs) {
             const time = new Date(log.timestamp).toISOString().split('T')[1].replace('Z', '');
-            console.log(`[${time}] [${log.level.toUpperCase()}] ${log.text}`);
+            const kind = log.type && log.type !== 'console' ? ` (${log.type})` : '';
+            console.log(`[${time}] [${log.level.toUpperCase()}]${kind} ${log.text}`);
           }
         }
       } else {
@@ -215,16 +253,14 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'network': {
       const clear = args.includes('--clear');
-      const res = await DaemonClient.send({ action: 'network', payload: { clear } });
+      const failedOnly = args.includes('--failed');
+      const res = await DaemonClient.send({ action: 'network', payload: { clear, failedOnly } });
       if (res.success) {
-        const events = res.data as Array<{ method: string; url: string; status?: number; timestamp: number }>;
+        let events = res.data as Array<{ method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }>;
         if (events.length === 0) {
-          console.log('No network events recorded.');
+          console.log(failedOnly ? 'No failed requests recorded.' : 'No network events recorded.');
         } else {
-          for (const ev of events) {
-            const statusStr = ev.status ? `[${ev.status}]` : '[PENDING]';
-            console.log(`${statusStr} ${ev.method} ${ev.url}`);
-          }
+          for (const ev of events) console.log(formatNetworkEvent(ev));
         }
       } else {
         console.error(`✗ Error: ${res.error}`);
@@ -234,46 +270,158 @@ export async function handleCLI(args: string[]): Promise<void> {
     }
 
     case 'click': {
-      const selector = args[1];
+      let selector: string | undefined;
       let waitForMs = 0;
-      for (let i = 2; i < args.length; i++) {
-        if ((args[i] === '--wait-for' || args[i] === '-w') && args[i + 1]) {
-          waitForMs = parseMs(args[++i], '--wait-for');
-        }
+      const opts: Record<string, unknown> = {};
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i];
+        if ((a === '--wait-for' || a === '-w') && args[i + 1]) waitForMs = parseMs(args[++i], '--wait-for');
+        else if (a === '--js') opts.method = 'js';
+        else if (a === '--double') opts.clickCount = 2;
+        else if (a === '--right') opts.button = 'right';
+        else if (a === '--middle') opts.button = 'middle';
+        else if (a === '--force') opts.force = true;
+        else if (selector === undefined) selector = a;
+        else usage('click', `unexpected argument '${a}'`);
       }
-      if (!selector) {
-        console.error('Usage: btool click <selector> [--wait-for <ms>]');
-        process.exit(1);
-      }
+      if (!selector) usage('click');
       // The daemon answers only after the post-click wait, so give the request that long on top.
       const res = await DaemonClient.send(
-        { action: 'click', payload: { selector, waitForMs } },
+        { action: 'click', payload: { selector, waitForMs, ...opts } },
         DEFAULT_DAEMON_TIMEOUT_MS + waitForMs
       );
-      if (res.success) {
-        console.log(`✓ Clicked element: ${selector}`);
-      } else {
-        console.error(`✗ Error: ${res.error}`);
-        process.exit(1);
+      report(res, () => `✓ Clicked element: ${selector}`);
+      break;
+    }
+
+    case 'tabs': {
+      const res = await DaemonClient.send({ action: 'tabs' });
+      report(res, () => formatTabs(res.data.tabs) + (res.data.followPopups ? '\n(following popups)' : ''));
+      break;
+    }
+
+    case 'tab': {
+      const sub = args[1];
+      let payload: Record<string, unknown>;
+      if (sub === 'new') payload = { op: 'new', url: args[2] };
+      else if (sub === 'close') payload = { op: 'close', ref: args[2] };
+      else if (sub === 'follow' && (args[2] === 'on' || args[2] === 'off')) payload = { op: 'follow', follow: args[2] === 'on' };
+      else if (sub && sub !== 'follow') payload = { op: 'switch', ref: sub };
+      else usage('tab');
+      const res = await DaemonClient.send({ action: 'tab', payload: payload! });
+      report(res, () => {
+        if (payload.op === 'follow') return `✓ ${res.data.followPopups ? 'Following' : 'Not following'} popups`;
+        const cur = res.data.current;
+        const prefix = payload.op === 'close' ? `✓ Closed tab; now on` : payload.op === 'new' ? '✓ Opened' : '✓ Switched to';
+        return `${prefix} tab ${cur.index}: ${cur.title || '(untitled)'} — ${cur.url}`;
+      });
+      break;
+    }
+
+    case 'hover': {
+      const selector = args[1];
+      if (!selector) usage('hover');
+      const res = await DaemonClient.send({ action: 'hover', payload: { selector, force: args.includes('--force') } });
+      report(res, () => `✓ Hovering over ${selector}`);
+      break;
+    }
+
+    case 'type': {
+      const positional: string[] = [];
+      let clear = false;
+      let delayMs: number | undefined;
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--clear') clear = true;
+        else if (args[i] === '--delay' && args[i + 1]) delayMs = parseMs(args[++i], '--delay');
+        else positional.push(args[i]);
       }
+      // `type <text>` types into whatever has focus; `type <selector> <text>` focuses it first.
+      if (positional.length < 1 || positional.length > 2) usage('type');
+      const [selector, text] = positional.length === 2 ? positional : [undefined, positional[0]];
+      const res = await DaemonClient.send(
+        { action: 'type', payload: { selector, text, clear, delayMs } },
+        DEFAULT_DAEMON_TIMEOUT_MS + (delayMs ?? 0) * [...text].length
+      );
+      report(res, () => `✓ Typed ${[...text].length} characters${selector ? ` into ${selector}` : ''}` +
+        (res.data?.value !== undefined ? ` (value: ${JSON.stringify(res.data.value)})` : ''));
+      break;
+    }
+
+    case 'press': {
+      let key: string | undefined;
+      let selector: string | undefined;
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--on' && args[i + 1]) selector = args[++i];
+        else if (key === undefined) key = args[i];
+        else usage('press', `unexpected argument '${args[i]}'`);
+      }
+      if (!key) usage('press');
+      const res = await DaemonClient.send({ action: 'press', payload: { key, selector } });
+      report(res, () => `✓ Pressed ${key}${selector ? ` on ${selector}` : ''}`);
+      break;
+    }
+
+    case 'select': {
+      const selector = args[1];
+      const values = args.slice(2);
+      if (!selector || values.length === 0) usage('select');
+      const res = await DaemonClient.send({ action: 'select', payload: { selector, values } });
+      report(res, () => `✓ Selected ${res.data.selected.map((v: string) => JSON.stringify(v)).join(', ')} in ${selector}`);
+      break;
+    }
+
+    case 'scroll': {
+      const rest = args.slice(1);
+      let payload: Record<string, unknown>;
+      if (rest.length === 1 && (rest[0] === 'top' || rest[0] === 'bottom')) {
+        payload = { to: rest[0] };
+      } else if (rest.length === 2 && rest.every((v) => /^-?\d+$/.test(v))) {
+        payload = { deltaX: Number(rest[0]), deltaY: Number(rest[1]) };
+      } else if (rest.length === 1) {
+        payload = { target: rest[0] };
+      } else {
+        usage('scroll');
+      }
+      const res = await DaemonClient.send({ action: 'scroll', payload: payload! });
+      report(res, () => `✓ Scrolled (page at x=${res.data.scrollX}, y=${res.data.scrollY})`);
       break;
     }
 
     case 'wait': {
-      const selector = args[1];
       let timeoutMs = 30000;
-      for (let i = 2; i < args.length; i++) {
-        if ((args[i] === '--timeout' || args[i] === '-t') && args[i + 1]) {
-          timeoutMs = parseInt(args[++i], 10);
+      const cond: Record<string, string | number> = {};
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i];
+        if ((a === '--timeout' || a === '-t') && args[i + 1]) {
+          timeoutMs = parseMs(args[++i], '--timeout');
+        } else if (a === '--text' && args[i + 1] !== undefined) {
+          cond.text = args[++i];
+        } else if (a === '--url' && args[i + 1] !== undefined) {
+          cond.url = args[++i];
+        } else if (a === '--gone' && args[i + 1] !== undefined) {
+          cond.gone = args[++i];
+        } else if (a === '--network-idle') {
+          // Optional value: idle period in ms (default 500).
+          cond.networkIdleMs = args[i + 1] !== undefined && /^\d+$/.test(args[i + 1]) ? parseMs(args[++i], '--network-idle') : 500;
+        } else if (!a.startsWith('-') && cond.selector === undefined) {
+          cond.selector = a;
+        } else {
+          console.error(`✗ Error: unexpected argument '${a}'`);
+          process.exit(1);
         }
       }
-      if (!selector) {
-        console.error('Usage: btool wait <selector> [--timeout <ms>]');
+      if (Object.keys(cond).length !== 1) {
+        console.error('Usage: btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id> | --network-idle [ms]  [--timeout <ms>]');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'wait-for', payload: { selector, timeout: timeoutMs } }, timeoutMs + 30000);
+      const res = await DaemonClient.send({ action: 'wait-for', payload: { ...cond, timeout: timeoutMs } }, timeoutMs + 30000);
       if (res.success) {
-        console.log(`✓ Element found: ${selector}`);
+        const what = cond.selector !== undefined ? `Element found: ${cond.selector}`
+          : cond.gone !== undefined ? `Element gone: ${cond.gone}`
+          : cond.text !== undefined ? `Text found: ${JSON.stringify(cond.text)}`
+          : cond.url !== undefined ? `URL matched: ${res.data?.url}`
+          : `Network idle for ${cond.networkIdleMs}ms`;
+        console.log(`✓ ${what} (after ${res.data?.waitedMs}ms)`);
       } else {
         console.error(`✗ Error: ${res.error}`);
         process.exit(1);
@@ -322,9 +470,13 @@ export async function handleCLI(args: string[]): Promise<void> {
       let cwd = process.cwd(); // run where the user is, not where the daemon was started
       let i = 1;
       for (; i < args.length; i++) {
-        if ((args[i] === '--timeout' || args[i] === '-t') && args[i + 1]) {
+        if ((args[i] === '--timeout' || args[i] === '-t' || args[i] === '--cwd') && args[i + 1] === undefined) {
+          console.error(`✗ ${args[i]} needs a value`);
+          process.exit(1);
+        }
+        if (args[i] === '--timeout' || args[i] === '-t') {
           timeoutMs = parseMs(args[++i], '--timeout');
-        } else if (args[i] === '--cwd' && args[i + 1]) {
+        } else if (args[i] === '--cwd') {
           cwd = path.resolve(args[++i]);
         } else if (args[i] === '--') {
           i++;
@@ -354,22 +506,29 @@ export async function handleCLI(args: string[]): Promise<void> {
     }
 
     case 'status': {
-      if (!DaemonClient.isRunning()) {
-        console.log('No btool daemon running.');
+      const state = await DaemonClient.probe();
+      if (state !== 'running') {
+        console.log(describeNotRunning(state));
+        if (state === 'unresponsive') process.exit(1);
         return;
       }
       const res = await DaemonClient.send({ action: 'status' });
       if (res.success) {
-        console.log(`Active browser: ${res.data.activeBrowser || 'None'}`);
+        console.log(`Active browser: ${res.data.activeBrowser || 'None'}${res.data.port ? ` (debugging port ${res.data.port})` : ''}`);
+        if (res.data.pid) console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
+        console.log(`Log: ${logPath()}`);
       } else {
         console.error(`✗ Error: ${res.error}`);
+        process.exit(1);
       }
       break;
     }
 
     case 'stop': {
-      if (!DaemonClient.isRunning()) {
-        console.log('Daemon is not running.');
+      const state = await DaemonClient.probe();
+      if (state !== 'running') {
+        console.log(describeNotRunning(state));
+        if (state === 'unresponsive') process.exit(1);
         return;
       }
       const res = await DaemonClient.send({ action: 'stop' });
@@ -377,6 +536,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.log('✓ Stopped session and browser.');
       } else {
         console.error(`✗ Error: ${res.error}`);
+        process.exit(1);
       }
       break;
     }
@@ -389,6 +549,62 @@ export async function handleCLI(args: string[]): Promise<void> {
 }
 
 const BROWSERS = ['zen', 'firefox', 'brave'] as const;
+
+export function formatTabs(tabs: Array<{ index: number; id: string; url: string; title: string; active: boolean; opener?: string }>): string {
+  return tabs.map((t) => `${t.active ? '*' : ' '} [${t.index}] ${t.title || '(untitled)'} — ${t.url}${t.opener ? '  (popup)' : ''}`).join('\n');
+}
+
+const USAGE: Record<string, string> = {
+  tab: 'btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off',
+  click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',
+  hover: 'btool hover <selector|id> [--force]',
+  type: 'btool type [<selector|id>] <text> [--clear] [--delay <ms>]',
+  press: 'btool press <key|chord> [--on <selector|id>]   e.g. Enter, Escape, Control+a, Shift+Tab',
+  select: 'btool select <selector|id> <value|label> [more values for a multiple select]',
+  scroll: 'btool scroll <selector|id> | top | bottom | <deltaX> <deltaY>'
+};
+
+function usage(command: string, problem?: string): never {
+  if (problem) console.error(`✗ Error: ${problem}`);
+  console.error(`Usage: ${USAGE[command]}`);
+  process.exit(1);
+}
+
+function report(res: { success: boolean; error?: string }, ok: () => string): void {
+  if (res.success) {
+    console.log(ok());
+  } else {
+    console.error(`✗ Error: ${res.error}`);
+    process.exit(1);
+  }
+}
+
+export function formatNetworkEvent(ev: { method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }): string {
+  const tag = ev.state === 'failed'
+    ? `[FAILED ${ev.error ?? ''}]`.replace(' ]', ']')
+    : ev.state === 'pending' || ev.status === undefined
+      ? '[PENDING]'
+      : `[${ev.status}]`;
+  const time = ev.durationMs !== undefined && ev.state !== 'pending' ? ` (${ev.durationMs}ms)` : '';
+  return `${tag} ${ev.method} ${ev.url}${time}`;
+}
+
+/** For status/stop when no daemon answers; removes a stale socket so the next start is clean. */
+function describeNotRunning(state: 'unresponsive' | 'stale' | 'absent'): string {
+  const socket = socketPath();
+  if (state === 'unresponsive') {
+    return `✗ Something holds ${socket} but does not answer. See ${logPath()}.`;
+  }
+  if (state === 'stale') {
+    try {
+      fs.unlinkSync(socket);
+    } catch {
+      // already gone
+    }
+    return `No btool daemon running (removed a stale socket left by one that exited; its log: ${logPath()}).`;
+  }
+  return 'No btool daemon running.';
+}
 
 function parsePort(value: string): number {
   const n = Number(value);
@@ -416,34 +632,58 @@ Targeting Zen Browser, Firefox, and Brave with CLI Execution
 USAGE:
   btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>] [--restart]
   btool navigate <url>
-  btool snapshot
+  btool snapshot [--a11y] [--json]
   btool elements
-  btool screenshot [-o <path>]
+  btool screenshot [-o <path>] [--full-page | --selector <selector|id>]
   btool cookies [get | save <path> | load <path>]
-  btool logs [--clear]
-  btool network [--clear]
-  btool click <selector|id> [--wait-for <ms>]
-  btool wait <selector|id> [--timeout <ms>]
+  btool logs [--errors] [--clear]
+  btool network [--failed] [--clear]
+  btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
+  btool tabs
+  btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off
+  btool hover <selector|id> [--force]
+  btool type [<selector|id>] <text> [--clear] [--delay <ms>]
+  btool press <key|chord> [--on <selector|id>]
+  btool select <selector|id> <value|label>...
+  btool scroll <selector|id> | top | bottom | <deltaX> <deltaY>
+  btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id>
+             | --network-idle [ms]   [--timeout <ms>]
   btool fill <selector|id> <value>
   btool eval <expression>
   btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>
   btool status
   btool stop
-  btool --mcp
+  btool --mcp [--standalone]
+
+MCP:
+  btool --mcp runs an MCP server on stdio. Its tools use the same daemon as the CLI (spawned if
+  needed), so both drive one browser session. A daemon the MCP server spawned is stopped when it
+  exits. --standalone (or BTOOL_MCP_STANDALONE=1) runs a private browser inside the MCP process.
 
 ENVIRONMENT:
   BTOOL_SWEEP_DIRS   Extra directories (separated like PATH) to clean of stale btool-* dirs on start
+  BTOOL_SOCKET       Daemon socket (default ~/.btool.sock; created 0600)
+  BTOOL_LOG          Daemon log file (default $XDG_STATE_HOME/btool/daemon.log, else
+                     ~/.local/state/btool/daemon.log)
 
 EXAMPLES:
   btool start --browser zen
-  btool start --browser zen --port 9223
+  btool start --browser zen --port 9223      (default: a free port the browser picks)
   btool navigate https://example.com
   btool snapshot
   btool eval "document.title"
   btool exec "curl -s https://httpbin.org/ip"
   btool exec --timeout 5000 -- make test
   btool click "button.submit" --wait-for 2000
+  btool type "#search" "running shoes" && btool press Enter
+  btool press Control+a --on "#editor"
+  btool select "#country" "New Zealand"
+  btool scroll 0 800
   btool wait "[data-btool-id=\"1\"]" --timeout 10000
+  btool wait --text "Welcome back"
+  btool wait --url "/dashboard/"
+  btool wait --gone .spinner
+  btool wait --network-idle 1000
   btool stop
 `);
 }

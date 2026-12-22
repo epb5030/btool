@@ -6,6 +6,10 @@ import * as os from 'node:os';
 import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
+import { Capture } from './capture.js';
+import { withDeepDom } from './dom.js';
+import { A11Y_SCRIPT, formatA11y } from './a11y.js';
+import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
 function deserializeBiDiValue(remoteValue) {
     if (!remoteValue || typeof remoteValue !== 'object')
         return remoteValue;
@@ -74,6 +78,20 @@ function resolveOnPath(name) {
     }
     return null;
 }
+/** A wait that can't succeed by retrying (e.g. an invalid selector). */
+class WaitAbort extends Error {
+}
+/** A numeric target is a btool element ID from `elements`; anything else is a CSS selector. */
+export function toSelector(target) {
+    const t = target.trim();
+    return /^\d+$/.test(t) ? `[data-btool-id="${t}"]` : target;
+}
+/** Width and height from a PNG's IHDR chunk, if it is one. */
+export function pngSize(bytes) {
+    if (bytes.length < 24 || bytes.toString('ascii', 1, 4) !== 'PNG')
+        return {};
+    return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
 /** Thrown when launch() is called while a browser is already running (or starting). */
 export class BrowserAlreadyRunningError extends Error {
     browser;
@@ -92,8 +110,10 @@ export class BrowserEngine {
     tempProfileDir = null;
     resolvedProfile = null;
     activeBrowser = null;
-    consoleLogs = [];
-    networkEvents = [];
+    /** The remote debugging port in use, once connected. */
+    debugPort = null;
+    /** Console messages, uncaught exceptions and network requests of the current session. */
+    capture = new Capture();
     static BINARY_CANDIDATES = {
         zen: ['/usr/bin/zen-browser', '/usr/bin/zen', 'zen-browser', 'zen', '/opt/zen-browser/zen', '/opt/zen/zen'],
         firefox: ['/usr/bin/firefox', 'firefox'],
@@ -124,8 +144,7 @@ export class BrowserEngine {
             await this.close();
         }
         this.launching = true;
-        this.consoleLogs = [];
-        this.networkEvents = [];
+        this.capture.reset();
         try {
             await this.doLaunch(options);
         }
@@ -139,8 +158,12 @@ export class BrowserEngine {
         }
     }
     async doLaunch(options) {
-        const { browser, headless = false, profile, port = 9222 } = options;
+        const { browser, headless = false, profile, port = 0 } = options;
         const binary = BrowserEngine.findBinary(browser);
+        // A fixed port that something already listens on would connect us to the wrong browser.
+        if (port !== 0 && (await BrowserEngine.isPortOpen(port))) {
+            throw new Error(`Port ${port} is already in use (another browser or btool session?). Choose another --port, or omit it to pick a free one.`);
+        }
         this.activeBrowser = browser;
         this.resolvedProfile = await ProfileManager.resolveProfile(browser, profile);
         const profileDir = this.resolvedProfile.path;
@@ -150,9 +173,10 @@ export class BrowserEngine {
                 args.push('--headless');
             args.push('--no-remote');
             args.push('--profile', profileDir);
+            // No --remote-allow-hosts/--remote-allow-origins: Firefox then accepts only connections
+            // to localhost with no Origin header (what btool's own WebSocket sends), so web pages
+            // can't reach the remote agent. '*' let any origin drive the browser.
             args.push('--remote-debugging-port', port.toString());
-            args.push('--remote-allow-origins', '*');
-            args.push('--remote-allow-hosts', '*');
         }
         else if (browser === 'brave') {
             if (headless)
@@ -163,16 +187,31 @@ export class BrowserEngine {
             }
             args.push(`--remote-debugging-port=${port}`);
             args.push('--no-first-run', '--no-default-browser-check');
+            // Open a blank page rather than the New Tab Page, whose own chrome:// requests would
+            // fill the network log (and which may restore the cloned profile's last session).
+            args.push('about:blank');
         }
         const child = spawn(binary, args, {
             stdio: ['ignore', 'ignore', 'pipe'],
             detached: true
         });
         this.process = child;
-        // Keep the tail of stderr so launch failures can say why.
+        // Keep the tail of stderr so launch failures can say why, and watch it for the line where
+        // the browser reports its debugging endpoint (the only way to learn a port it picked itself).
         let stderrTail = '';
+        let partialLine = '';
+        let onEndpoint = () => { };
+        const endpoint = new Promise((resolve) => { onEndpoint = resolve; });
         child.stderr?.on('data', (d) => {
-            stderrTail = (stderrTail + d.toString()).slice(-4096);
+            const text = d.toString();
+            stderrTail = (stderrTail + text).slice(-4096);
+            const lines = (partialLine + text).split('\n');
+            partialLine = lines.pop() ?? '';
+            for (const line of lines) {
+                const url = BrowserEngine.parseEndpoint(browser, line);
+                if (url)
+                    onEndpoint(url);
+            }
         });
         // Reject as soon as the browser fails to spawn or exits during startup,
         // instead of waiting out the port timeout (or crashing on an unhandled 'error').
@@ -189,87 +228,309 @@ export class BrowserEngine {
         });
         startupFailure.catch(() => { }); // handled via Promise.race below
         try {
-            await Promise.race([this.connectProtocol(browser, port), startupFailure]);
+            await Promise.race([this.connectProtocol(browser, port, endpoint), startupFailure]);
         }
         finally {
             startupWatch.stop?.();
         }
     }
-    async connectProtocol(browser, port) {
-        await this.waitForPort(port, 15000);
+    /**
+     * The WebSocket URL a browser prints on stderr once its remote agent listens:
+     * Firefox/Zen "WebDriver BiDi listening on ws://127.0.0.1:PORT",
+     * Chromium/Brave "DevTools listening on ws://127.0.0.1:PORT/devtools/browser/ID".
+     */
+    static parseEndpoint(browser, line) {
+        const re = browser === 'brave' ? /DevTools listening on (ws:\/\/\S+)/ : /WebDriver BiDi listening on (ws:\/\/\S+)/;
+        return re.exec(line)?.[1] ?? null;
+    }
+    static async isPortOpen(port) {
+        const net = await import('node:net');
+        return new Promise((resolve) => {
+            const socket = net.createConnection({ port, host: '127.0.0.1' });
+            socket.once('connect', () => { socket.destroy(); resolve(true); });
+            socket.once('error', () => { socket.destroy(); resolve(false); });
+        });
+    }
+    async connectProtocol(browser, port, endpoint) {
+        // With port 0 the browser picks a free port and reports it on stderr.
+        let reported = null;
+        if (port === 0) {
+            let timer;
+            reported = await Promise.race([
+                endpoint,
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('Timed out waiting for the browser to report its remote debugging endpoint')), 15000);
+                })
+            ]).finally(() => clearTimeout(timer));
+            port = Number(new URL(reported).port);
+        }
+        else {
+            await this.waitForPort(port, 15000);
+        }
+        this.debugPort = port;
         if (browser === 'firefox' || browser === 'zen') {
             const bidiUrl = `ws://127.0.0.1:${port}/session`;
             this.bidi = new BiDiClient(bidiUrl);
             await this.bidi.connect();
             // Create session
             await this.bidi.send('session.new', { capabilities: {} });
-            // Get initial browsing context
+            // Get initial browsing context (top-level contexts are the tabs)
             const tree = await this.bidi.send('browsingContext.getTree', {});
-            if (tree && tree.contexts && tree.contexts.length > 0) {
-                this.currentContextId = tree.contexts[0].context;
+            this.tabOrder = (tree?.contexts || []).map((c) => c.context);
+            // Iframes that already exist (later ones arrive as contextCreated), for network idle.
+            const walk = (c) => {
+                for (const child of c?.children || []) {
+                    this.frameParent.set(child.context, c.context);
+                    walk(child);
+                }
+            };
+            (tree?.contexts || []).forEach(walk);
+            if (this.tabOrder.length > 0) {
+                this.currentContextId = this.tabOrder[0];
             }
-            // Subscribe to log and network events
-            try {
-                await this.bidi.send('session.subscribe', {
-                    events: ['log.entryAdded', 'network.responseCompleted']
-                });
-                this.bidi.on('log.entryAdded', (params) => {
-                    this.consoleLogs.push({
-                        level: params.level || 'info',
-                        text: params.text || JSON.stringify(params),
-                        timestamp: params.timestamp || Date.now()
-                    });
-                    if (this.consoleLogs.length > 200)
-                        this.consoleLogs.shift();
-                });
-                this.bidi.on('network.responseCompleted', (params) => {
-                    this.networkEvents.push({
-                        method: params.request?.method || 'GET',
-                        url: params.request?.url || '',
-                        status: params.response?.status,
-                        timestamp: Date.now()
-                    });
-                    if (this.networkEvents.length > 200)
-                        this.networkEvents.shift();
-                });
+            // Track tabs and popups as they open and close.
+            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed']) {
+                try {
+                    await this.bidi.send('session.subscribe', { events: [event] });
+                }
+                catch {
+                    // not supported by this browser build
+                }
             }
-            catch {
-                // Event subscription may vary by browser build
+            this.bidi.on('browsingContext.contextCreated', (p) => {
+                if (p?.parent) {
+                    // an iframe: remember its parent, to tell which tab its requests belong to
+                    this.frameParent.set(p.context, p.parent);
+                    return;
+                }
+                this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
+            });
+            this.bidi.on('browsingContext.contextDestroyed', (p) => {
+                if (p?.parent) {
+                    this.frameParent.delete(p.context);
+                    return;
+                }
+                this.onTabClosed(p.context);
+            });
+            // Subscribe one event at a time: a build without one of them still gets the rest.
+            for (const event of Capture.BIDI_EVENTS) {
+                try {
+                    await this.bidi.send('session.subscribe', { events: [event] });
+                    this.bidi.on(event, (params) => this.capture.onBiDi(event, params));
+                }
+                catch {
+                    // not supported by this browser build
+                }
             }
         }
         else {
-            const wsUrl = await CDPClient.discoverWebSocketUrl(port);
+            const wsUrl = reported ?? (await CDPClient.discoverWebSocketUrl(port));
             this.cdp = new CDPClient(wsUrl);
             await this.cdp.connect();
             // The /json/version endpoint is browser-level; Page/Runtime/DOM only exist on a page session.
-            await this.cdp.attachToPage();
-            await this.cdp.send('Page.enable');
-            // Needed for Page.lifecycleEvent, which navigate() uses to wait for the right load.
-            await this.cdp.send('Page.setLifecycleEventsEnabled', { enabled: true });
-            await this.cdp.send('Runtime.enable');
-            await this.cdp.send('DOM.enable');
-            await this.cdp.send('Network.enable');
-            this.cdp.on('Runtime.consoleAPICalled', (params) => {
-                const text = (params.args || []).map((a) => a.value || a.description || '').join(' ');
-                this.consoleLogs.push({
-                    level: params.type || 'info',
-                    text,
-                    timestamp: Date.now()
-                });
-                if (this.consoleLogs.length > 200)
-                    this.consoleLogs.shift();
+            const firstSession = await this.cdp.attachToPage();
+            await this.enableCdpSession();
+            this.cdpSessions.set(this.cdp.targetId, firstSession);
+            for (const event of Capture.CDP_EVENTS) {
+                this.cdp.on(event, (params) => this.capture.onCDP(event, params));
+            }
+            // Track tabs and popups (browser-level events, so they arrive whichever tab is current).
+            const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
+            this.tabOrder = targetInfos.filter((t) => t.type === 'page').map((t) => t.targetId);
+            this.cdp.on('Target.targetCreated', (p) => {
+                if (p?.targetInfo?.type === 'page')
+                    this.onTabOpened(p.targetInfo.targetId, p.targetInfo.openerId ?? null);
             });
-            this.cdp.on('Network.responseReceived', (params) => {
-                this.networkEvents.push({
-                    method: 'HTTP',
-                    url: params.response?.url || '',
-                    status: params.response?.status,
-                    timestamp: Date.now()
-                });
-                if (this.networkEvents.length > 200)
-                    this.networkEvents.shift();
+            this.cdp.on('Target.targetDestroyed', (p) => this.onTabClosed(p?.targetId));
+            await this.cdp.send('Target.setDiscoverTargets', { discover: true }, { browserLevel: true });
+        }
+    }
+    /** Enable the domains btool uses on the CDP session commands currently go to. */
+    async enableCdpSession() {
+        const cdp = this.cdp;
+        await cdp.send('Page.enable');
+        // Needed for Page.lifecycleEvent, which navigate() uses to wait for the right load.
+        await cdp.send('Page.setLifecycleEventsEnabled', { enabled: true });
+        await cdp.send('Runtime.enable');
+        await cdp.send('DOM.enable');
+        await cdp.send('Network.enable');
+        // Log.entryAdded: the browser's own messages (CSP violations, failed loads, deprecations).
+        await cdp.send('Log.enable');
+    }
+    // ---- Tabs ----
+    /** Tab ids (BiDi context ids / CDP target ids) in the order they opened. */
+    tabOrder = [];
+    /** CDP sessions already attached and enabled, by target id. */
+    cdpSessions = new Map();
+    /** BiDi iframe context -> parent context. */
+    frameParent = new Map();
+    /** The tab (top-level context) a BiDi context belongs to. */
+    topContext(ctx) {
+        for (let i = 0; i < 50 && this.frameParent.has(ctx); i++)
+            ctx = this.frameParent.get(ctx);
+        return ctx;
+    }
+    /** Switch to popups (tabs opened by a page) as soon as they open. */
+    followPopups = false;
+    get currentTabId() {
+        return this.bidi ? this.currentContextId : this.cdp?.targetId ?? null;
+    }
+    onTabOpened(id, opener) {
+        if (!id || this.tabOrder.includes(id))
+            return;
+        this.tabOrder.push(id);
+        if (this.followPopups && opener) {
+            this.switchTab(id).catch(() => {
+                // it may have closed already
             });
         }
+    }
+    onTabClosed(id) {
+        if (!id)
+            return;
+        this.tabOrder = this.tabOrder.filter((t) => t !== id);
+        this.cdpSessions.delete(id);
+        // If the current tab went away (a popup closed itself), carry on in the last one left.
+        if (id === this.currentTabId && this.tabOrder.length > 0) {
+            this.switchTab(this.tabOrder[this.tabOrder.length - 1]).catch(() => { });
+        }
+    }
+    /** The open tabs, in the order they opened, numbered from 1. */
+    async listTabs() {
+        if (this.bidi) {
+            const tree = await this.bidi.send('browsingContext.getTree', { maxDepth: 0 });
+            const contexts = tree?.contexts || [];
+            const ordered = this.ordered(contexts.map((c) => c.context));
+            const tabs = [];
+            for (const [i, id] of ordered.entries()) {
+                const c = contexts.find((x) => x.context === id);
+                let title = '';
+                try {
+                    const r = await this.bidi.send('script.evaluate', { expression: 'document.title', target: { context: id }, awaitPromise: false }, { timeoutMs: 3000 });
+                    title = r?.result?.value ?? '';
+                }
+                catch {
+                    // a tab still loading, or one we can't script
+                }
+                tabs.push({ index: i + 1, id, url: c?.url ?? '', title, active: id === this.currentContextId, ...(c?.originalOpener ? { opener: c.originalOpener } : {}) });
+            }
+            return tabs;
+        }
+        if (this.cdp) {
+            const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
+            const pages = targetInfos.filter((t) => t.type === 'page');
+            return this.ordered(pages.map((t) => t.targetId)).map((id, i) => {
+                const t = pages.find((x) => x.targetId === id);
+                return { index: i + 1, id, url: t.url, title: t.title, active: id === this.cdp.targetId, ...(t.openerId ? { opener: t.openerId } : {}) };
+            });
+        }
+        throw new Error('No active browser connection');
+    }
+    /** Sort ids by when btool saw them open; ones it missed go last. */
+    ordered(ids) {
+        for (const id of ids)
+            if (!this.tabOrder.includes(id))
+                this.tabOrder.push(id);
+        this.tabOrder = this.tabOrder.filter((id) => ids.includes(id));
+        return [...this.tabOrder];
+    }
+    /** A tab by number (1-based, as listed) or by id (or a unique prefix of one). */
+    async resolveTab(ref) {
+        const tabs = await this.listTabs();
+        const text = String(ref).trim();
+        if (/^\d+$/.test(text)) {
+            const tab = tabs[Number(text) - 1];
+            if (!tab)
+                throw new Error(`No tab ${text}: there ${tabs.length === 1 ? 'is 1 tab' : `are ${tabs.length} tabs`}`);
+            return tab;
+        }
+        const matches = tabs.filter((t) => t.id === text || t.id.startsWith(text));
+        if (matches.length !== 1)
+            throw new Error(matches.length ? `'${text}' matches several tabs` : `No tab with id '${text}'`);
+        return matches[0];
+    }
+    /** Make a tab the one every other command acts on. */
+    async switchTab(ref) {
+        const tab = typeof ref === 'string' && this.tabOrder.includes(ref) && !/^\d+$/.test(ref)
+            ? { index: this.tabOrder.indexOf(ref) + 1, id: ref, url: '', title: '', active: false }
+            : await this.resolveTab(ref);
+        if (this.bidi) {
+            this.currentContextId = tab.id;
+            try {
+                await this.bidi.send('browsingContext.activate', { context: tab.id });
+            }
+            catch {
+                // not supported by every build; headless doesn't need it
+            }
+        }
+        else if (this.cdp) {
+            if (this.cdp.targetId !== tab.id) {
+                let session = this.cdpSessions.get(tab.id);
+                if (!session) {
+                    session = await this.cdp.attachToTarget(tab.id);
+                    this.cdp.useSession(tab.id, session);
+                    await this.enableCdpSession();
+                    this.cdpSessions.set(tab.id, session);
+                }
+                else {
+                    this.cdp.useSession(tab.id, session);
+                }
+                // Requests the old tab still had in flight will never report back here.
+                this.capture.abandonInFlight();
+            }
+            try {
+                await this.cdp.send('Target.activateTarget', { targetId: tab.id }, { browserLevel: true });
+            }
+            catch {
+                // headless
+            }
+        }
+        else {
+            throw new Error('No active browser connection');
+        }
+        return (await this.listTabs()).find((t) => t.id === tab.id) ?? { ...tab, active: true };
+    }
+    /** Open a new tab (and switch to it), optionally loading a URL. */
+    async newTab(url) {
+        let id;
+        if (this.bidi) {
+            const res = await this.bidi.send('browsingContext.create', { type: 'tab' });
+            id = res.context;
+        }
+        else if (this.cdp) {
+            const res = await this.cdp.send('Target.createTarget', { url: 'about:blank' }, { browserLevel: true });
+            id = res.targetId;
+        }
+        else {
+            throw new Error('No active browser connection');
+        }
+        if (!this.tabOrder.includes(id))
+            this.tabOrder.push(id);
+        await this.switchTab(id);
+        if (url)
+            await this.navigate(url);
+        return this.resolveTab(id);
+    }
+    /** Close a tab (default: the current one). Closing the current tab switches to a neighbour. */
+    async closeTab(ref) {
+        const tabs = await this.listTabs();
+        const tab = ref === undefined ? tabs.find((t) => t.active) : await this.resolveTab(ref);
+        if (!tab)
+            throw new Error('No current tab');
+        if (tabs.length === 1)
+            throw new Error('That is the only tab; use stop to close the browser');
+        if (tab.active) {
+            const i = tabs.findIndex((t) => t.id === tab.id);
+            await this.switchTab((tabs[i - 1] ?? tabs[i + 1]).id);
+        }
+        if (this.bidi)
+            await this.bidi.send('browsingContext.close', { context: tab.id });
+        else
+            await this.cdp.send('Target.closeTarget', { targetId: tab.id }, { browserLevel: true });
+        this.tabOrder = this.tabOrder.filter((t) => t !== tab.id);
+        this.cdpSessions.delete(tab.id);
+        const current = (await this.listTabs()).find((t) => t.active);
+        return { closed: tab.id, current };
     }
     async waitForPort(port, timeoutMs) {
         const start = Date.now();
@@ -396,52 +657,366 @@ export class BrowserEngine {
             throw new Error('No active browser connection');
         }
     }
-    async click(target, waitForMs = 0) {
-        const isId = /^\d+$/.test(target.trim());
-        const selector = isId ? `[data-btool-id="${target.trim()}"]` : target;
-        const script = `
-      (() => {
-        const el = document.querySelector(${JSON.stringify(selector)});
+    /**
+     * Click like a user: scroll the element into view, check that it is what's under the
+     * pointer at its center, then send real mouse events (pointerdown/mousedown/mouseup/click).
+     * `method: 'js'` uses el.click() instead (the old behaviour; no pointer events).
+     */
+    async click(target, waitForMs = 0, options = {}) {
+        if (options.method === 'js') {
+            const selector = toSelector(target);
+            await this.evaluate(withDeepDom(`
+        const el = __find(${JSON.stringify(selector)});
         if (!el) throw new Error("Element not found: " + ${JSON.stringify(selector)});
-        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         el.click();
         return true;
-      })()
-    `;
-        await this.evaluate(script);
+      `));
+        }
+        else {
+            const { x, y } = await this.elementPoint(target, options.force);
+            const button = options.button ?? 'left';
+            const count = options.clickCount ?? 1;
+            if (this.bidi)
+                await this.performBiDi(bidiClick(x, y, button, count));
+            else
+                await this.dispatchCdp(cdpClick(x, y, button, count));
+        }
         if (waitForMs > 0) {
             await new Promise((r) => setTimeout(r, waitForMs));
         }
     }
-    async waitForSelector(selector, timeoutMs = 30000) {
-        const script = `
-      (() => {
-        return new Promise((resolve) => {
-          const selector = ${JSON.stringify(selector)};
-          const start = Date.now();
-          const timeout = ${timeoutMs};
-
-          const check = () => {
-            const el = document.querySelector(selector);
-            if (el) {
-              resolve({ found: true, selector });
-              return;
+    async hover(target, options = {}) {
+        const { x, y } = await this.elementPoint(target, options.force);
+        if (this.bidi)
+            await this.performBiDi(bidiHover(x, y));
+        else
+            await this.dispatchCdp(cdpHover(x, y));
+    }
+    /**
+     * Type text with real key events (keydown/keypress/input/keyup per character), into `target`
+     * (focused first, caret at the end, or everything selected with `clear`) or, with no target,
+     * into whatever has focus. Returns the field's value afterwards when there is a target.
+     */
+    async type(target, text, options = {}) {
+        if (target)
+            await this.focusForTyping(target, Boolean(options.clear));
+        const delay = options.delayMs ?? 0;
+        if (this.bidi) {
+            const [source] = bidiType(text);
+            if (delay > 0) {
+                const actions = [];
+                source.actions.forEach((a, i) => {
+                    actions.push(a);
+                    if (a.type === 'keyUp' && i < source.actions.length - 1)
+                        actions.push({ type: 'pause', duration: delay });
+                });
+                source.actions = actions;
             }
-            if (Date.now() - start > timeout) {
-              resolve({ found: false, selector, timedOut: true });
-              return;
-            }
-            requestAnimationFrame(check);
-          };
-          check();
-        });
-      })()
-    `;
-        // Allow the in-page timeout to fire before the protocol request times out.
-        const result = await this.evaluate(script, { timeoutMs: timeoutMs + 10000 });
-        if (!result || !result.found) {
-            throw new Error(`Timeout waiting for selector: ${selector}`);
+            await this.performBiDi([source]);
         }
+        else {
+            for (const ch of text) {
+                await this.dispatchCdp(cdpType(ch));
+                if (delay > 0)
+                    await new Promise((r) => setTimeout(r, delay));
+            }
+        }
+        if (!target)
+            return {};
+        const value = await this.evaluate(withDeepDom(`
+      const el = __find(${JSON.stringify(toSelector(target))});
+      return el ? ('value' in el ? String(el.value) : el.textContent) : undefined;
+    `));
+        return { value };
+    }
+    /** Press a key or chord ("Enter", "Escape", "Control+a", "Shift+Tab"), optionally on `target`. */
+    async press(chord, target) {
+        // Parse first, so a bad key name fails before anything is focused.
+        const calls = this.bidi ? null : cdpChord(chord);
+        const sources = this.bidi ? bidiChord(chord) : null;
+        if (target)
+            await this.focusForKeys(target);
+        if (sources)
+            await this.performBiDi(sources);
+        else
+            await this.dispatchCdp(calls);
+    }
+    /** Choose options of a <select> by value or visible label; several for a multiple select. */
+    async select(target, values) {
+        if (values.length === 0)
+            throw new Error('Give at least one option value or label');
+        const selector = toSelector(target);
+        return await this.evaluate(withDeepDom(`
+      const selector = ${JSON.stringify(selector)};
+      const values = ${JSON.stringify(values)};
+      const el = __find(selector);
+      if (!el) throw new Error("Element not found: " + selector);
+      if (el.tagName !== 'SELECT') throw new Error(selector + " is a <" + el.tagName.toLowerCase() + ">, not a <select>; use fill or type");
+      if (el.disabled) throw new Error("Element is disabled: " + selector);
+      if (values.length > 1 && !el.multiple) throw new Error(selector + " allows only one option");
+      const opts = Array.from(el.options);
+      const picked = values.map((v) => {
+        const o = opts.find((o) => o.value === v) || opts.find((o) => o.label.trim() === v.trim());
+        if (!o) throw new Error("No option with value or label " + JSON.stringify(v) + " in " + selector +
+          ". Options: " + opts.map((o) => JSON.stringify(o.value)).join(', '));
+        if (o.disabled) throw new Error("Option " + JSON.stringify(v) + " is disabled");
+        return o;
+      });
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      el.focus();
+      for (const o of opts) o.selected = picked.includes(o);
+      const W = __win(el);
+      el.dispatchEvent(new W.Event('input', { bubbles: true }));
+      el.dispatchEvent(new W.Event('change', { bubbles: true }));
+      return { selected: Array.from(el.selectedOptions).map((o) => o.value) };
+    `));
+    }
+    /**
+     * Scroll: an element into view (`target`), the page to the top or bottom (`to`), or by a
+     * wheel delta (`deltaX`/`deltaY`, real wheel events over `target` or the viewport's center).
+     * Returns the window's scroll position afterwards.
+     */
+    async scroll(options) {
+        const position = '({ scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) })';
+        const wheel = options.deltaX !== undefined || options.deltaY !== undefined;
+        if (options.to) {
+            return await this.evaluate(`(() => { window.scrollTo({ top: ${options.to === 'top' ? 0 : 'document.documentElement.scrollHeight'}, behavior: 'instant' }); return ${position}; })()`);
+        }
+        if (!wheel) {
+            if (!options.target)
+                throw new Error('Scroll needs a target element, top/bottom, or a deltaX/deltaY');
+            await this.elementPoint(options.target, true);
+            return await this.evaluate(position);
+        }
+        // Scroll the target into view first (only if it isn't already, so the wheel delta still
+        // starts from where the page is), then wheel over its center.
+        const { x, y } = options.target
+            ? await this.elementPoint(options.target, true, 'if-needed')
+            : await this.evaluate('({ x: window.innerWidth / 2, y: window.innerHeight / 2 })');
+        const before = JSON.stringify(await this.evaluate(position));
+        if (this.bidi)
+            await this.performBiDi(bidiWheel(x, y, options.deltaX ?? 0, options.deltaY ?? 0));
+        else
+            await this.dispatchCdp(cdpWheel(x, y, options.deltaX ?? 0, options.deltaY ?? 0));
+        // Wheel scrolling is asynchronous (and may be smooth): wait for the position to settle.
+        let last = before;
+        let changed = false;
+        let stable = 0;
+        for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 25));
+            const now = JSON.stringify(await this.evaluate(position));
+            if (now !== last) {
+                changed = true;
+                stable = 0;
+            }
+            else {
+                stable++;
+            }
+            last = now;
+            // Settled after moving, or nothing moved at all (already at the end, or not scrollable).
+            if ((changed && stable >= 3) || (!changed && stable >= 10))
+                break;
+        }
+        return JSON.parse(last);
+    }
+    /**
+     * Scroll `target` into view and return its center in viewport coordinates. Unless `force`,
+     * refuses an element that is hidden, has no size, or is covered by another element there
+     * (a click would hit the other element). A click on an element's <label> counts as on it.
+     */
+    async elementPoint(target, force = false, scroll = true) {
+        const selector = toSelector(target);
+        const res = await this.evaluate(withDeepDom(`
+      const sel = ${JSON.stringify(selector)};
+      const el = __find(sel);
+      if (!el) throw new Error("Element not found: " + sel);
+      ${scroll === 'if-needed'
+            ? `{ const r = __rect(el); const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            if (cx < 0 || cy < 0 || cx > window.innerWidth || cy > window.innerHeight) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' }); }`
+            : scroll ? "el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });" : ''}
+      const box = __rect(el);
+      if (box.width === 0 || box.height === 0) {
+        return { error: "Element " + sel + " has no size (hidden, or display: none)" };
+      }
+      const x = box.left + box.width / 2, y = box.top + box.height / 2;
+      if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
+        return { error: "Element " + sel + " is outside the viewport and could not be scrolled into view" };
+      }
+      const hit = __hit(x, y);
+      const label = hit && hit.closest ? hit.closest('label') : null;
+      const ok = hit && (__contains(el, hit) || (label && label.control === el));
+      const describe = (n) => n ? "<" + n.tagName.toLowerCase() + (n.id ? "#" + n.id : "") +
+        (typeof n.className === 'string' && n.className.trim() ? "." + n.className.trim().split(/\\s+/).join(".") : "") + ">" : "nothing";
+      return { x, y, covered: ok ? null : describe(hit) };
+    `));
+        if (res?.error)
+            throw new Error(`${res.error}. (The js click method, el.click(), works without a visible box.)`);
+        if (res?.covered && !force) {
+            throw new Error(`Element ${selector} is covered by ${res.covered} at (${Math.round(res.x)}, ${Math.round(res.y)}), ` +
+                'so a click there would hit that instead. Close or wait out what covers it, or use force (click the point anyway) ' +
+                'or the js method (el.click()).');
+        }
+        return { x: res.x, y: res.y };
+    }
+    /**
+     * Focus an element to send keys to. Unlike focusForTyping it accepts read-only fields and any
+     * focusable element (Tab, arrows, Ctrl+C there are normal), and leaves the selection alone.
+     */
+    async focusForKeys(target) {
+        const selector = toSelector(target);
+        await this.evaluate(withDeepDom(`
+      const sel = ${JSON.stringify(selector)};
+      const el = __find(sel);
+      if (!el) throw new Error("Element not found: " + sel);
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      el.focus();
+      const active = el.getRootNode().activeElement;
+      if (active !== el && !(el.contains && el.contains(active))) {
+        throw new Error("Could not focus " + sel + " (a <" + el.tagName.toLowerCase() + "> is not focusable; give it a tabindex, or press without --on)");
+      }
+      return true;
+    `));
+    }
+    /** Focus a field for typing: caret at the end, or everything selected when `clear`. */
+    async focusForTyping(target, clear) {
+        const selector = toSelector(target);
+        await this.evaluate(withDeepDom(`
+      const sel = ${JSON.stringify(selector)};
+      const el = __find(sel);
+      if (!el) throw new Error("Element not found: " + sel);
+      if (el.disabled) throw new Error("Element is disabled: " + sel);
+      if (el.readOnly) throw new Error("Element is read-only: " + sel);
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      el.focus();
+      // In an iframe or shadow tree, activeElement is tracked per document / shadow root.
+      const active = el.getRootNode().activeElement;
+      if (active !== el && !(el.contains && el.contains(active))) {
+        throw new Error("Could not focus " + sel + " (a <" + el.tagName.toLowerCase() + "> is not focusable or editable)");
+      }
+      if ('value' in el && typeof el.value === 'string') {
+        const end = el.value.length;
+        // Some input types (email, number) have no selection API.
+        try { el.setSelectionRange(${clear ? '0' : 'end'}, end); } catch (e) { if (${clear}) el.select && el.select(); }
+      } else if (el.isContentEditable) {
+        const range = el.ownerDocument.createRange();
+        range.selectNodeContents(el);
+        ${clear ? '' : 'range.collapse(false);'}
+        const s = __win(el).getSelection();
+        s.removeAllRanges();
+        s.addRange(range);
+      }
+      return true;
+    `));
+    }
+    async dispatchCdp(calls) {
+        if (!this.cdp)
+            throw new Error('No active browser connection');
+        for (const c of calls)
+            await this.cdp.send(c.method, c.params);
+    }
+    async performBiDi(actions) {
+        if (!this.bidi || !this.currentContextId)
+            throw new Error('No active browser connection');
+        await this.bidi.send('input.performActions', { context: this.currentContextId, actions });
+    }
+    async waitForSelector(selector, timeoutMs = 30000) {
+        await this.waitFor({ selector }, timeoutMs);
+    }
+    /**
+     * Wait until a condition holds, polling from here rather than inside the page, so the wait
+     * survives navigations (a promise inside the page dies with it). Exactly one condition:
+     * - selector: an element matches (CSS or btool ID);
+     * - gone: no element matches (e.g. a spinner went away);
+     * - text: the page's visible text contains this string;
+     * - url: the URL contains this string, or matches it as a /regex/flags;
+     * - networkIdleMs: no request has been in flight for this many ms.
+     */
+    async waitFor(condition, timeoutMs = 30000, pollMs = 100) {
+        const kinds = ['selector', 'gone', 'text', 'url', 'networkIdleMs'].filter((k) => condition[k] !== undefined);
+        if (kinds.length !== 1) {
+            throw new Error('Wait for exactly one of: selector, gone, text, url, networkIdleMs');
+        }
+        const kind = kinds[0];
+        const started = Date.now();
+        const deadline = started + timeoutMs;
+        let lastError = null;
+        let detail = null;
+        let idleSince = null;
+        const urlRegex = kind === 'url' ? BrowserEngine.urlMatcher(condition.url) : null;
+        while (true) {
+            let met = false;
+            if (kind === 'networkIdleMs') {
+                if (!this.isActive)
+                    throw new Error('No active browser connection');
+                // Only the current tab's requests: a background tab that keeps polling isn't this page.
+                const inFlight = this.bidi
+                    ? this.capture.inFlight((ctx) => ctx === undefined || this.topContext(ctx) === this.currentContextId)
+                    : this.capture.inFlight();
+                if (inFlight > 0)
+                    idleSince = null;
+                else
+                    idleSince ??= Date.now();
+                met = idleSince !== null && Date.now() - idleSince >= condition.networkIdleMs;
+                detail = { inFlight };
+            }
+            else {
+                try {
+                    detail = await this.evaluate(BrowserEngine.waitCheckScript(kind, condition), { timeoutMs: 5000 });
+                    if (detail?.invalid)
+                        throw new WaitAbort(detail.invalid);
+                    met = kind === 'url' ? urlRegex(String(detail?.url ?? '')) : Boolean(detail?.met);
+                    lastError = null;
+                }
+                catch (err) {
+                    if (err instanceof WaitAbort || /No active browser connection/.test(err?.message))
+                        throw new Error(err.message);
+                    // Most likely mid-navigation (the page's context went away); try again.
+                    lastError = err?.message || String(err);
+                }
+            }
+            if (met)
+                return { condition: kind, waitedMs: Date.now() - started, ...(detail?.url ? { url: detail.url } : {}) };
+            if (Date.now() >= deadline) {
+                const what = kind === 'networkIdleMs' ? `the network to be idle for ${condition.networkIdleMs}ms (${detail?.inFlight ?? '?'} requests still in flight)`
+                    : kind === 'url' ? `the URL to match ${condition.url} (it is ${detail?.url ?? 'unknown'})`
+                        : kind === 'text' ? `text ${JSON.stringify(condition.text)}`
+                            : kind === 'gone' ? `${condition.gone} to disappear`
+                                : `selector: ${condition.selector}`;
+                throw new Error(`Timeout after ${timeoutMs}ms waiting for ${what}${lastError ? ` (last error: ${lastError})` : ''}`);
+            }
+            await new Promise((r) => setTimeout(r, Math.min(pollMs, Math.max(0, deadline - Date.now()))));
+        }
+    }
+    /** "/re/flags" is a regex; anything else matches as a substring. */
+    static urlMatcher(pattern) {
+        // /regex/flags, but only with real flags: /account/profile is a path, not regex "account"
+        // with flags "profile". Anything that isn't a valid regex is matched as plain text.
+        const m = /^\/(.+)\/([dgimsuyv]*)$/.exec(pattern);
+        if (m && new Set(m[2]).size === m[2].length) {
+            try {
+                const re = new RegExp(m[1], m[2].replace(/[gy]/g, ''));
+                return (url) => re.test(url);
+            }
+            catch {
+                // not a regex after all
+            }
+        }
+        return (url) => url.includes(pattern);
+    }
+    static waitCheckScript(kind, c) {
+        if (kind === 'url')
+            return '({ url: location.href })';
+        if (kind === 'text') {
+            return `(() => ({ met: !!document.body && document.body.innerText.includes(${JSON.stringify(c.text)}), url: location.href }))()`;
+        }
+        const sel = toSelector(kind === 'gone' ? c.gone : c.selector);
+        return withDeepDom(`
+      let el;
+      try { el = __find(${JSON.stringify(sel)}); }
+      catch (e) { return { invalid: "Invalid selector " + ${JSON.stringify(sel)} + ": " + e.message }; }
+      return { met: ${kind === 'gone' ? '!el' : '!!el'}, url: location.href };
+    `);
     }
     /**
      * Set the value of an input, textarea, select, checkbox/radio or contenteditable element
@@ -457,35 +1032,35 @@ export class BrowserEngine {
      * (e.g. "abc" in a number input).
      */
     async fill(target, value) {
-        const isId = /^\d+$/.test(target.trim());
-        const selector = isId ? `[data-btool-id="${target.trim()}"]` : target;
-        const script = `
-      (() => {
+        const selector = toSelector(target);
+        const script = withDeepDom(`
         const selector = ${JSON.stringify(selector)};
         const value = ${JSON.stringify(value)};
-        const el = document.querySelector(selector);
+        const el = __find(selector);
         if (!el) throw new Error("Element not found: " + selector);
         el.scrollIntoView({ block: 'center', inline: 'center' });
 
         if (el.disabled) throw new Error("Element is disabled: " + selector);
+        // Use the element's own window: in an iframe, its constructors and prototypes differ.
+        const W = __win(el);
         const fire = (type, init) => el.dispatchEvent(
-          type === 'input' ? new InputEvent('input', { bubbles: true, ...init }) : new Event(type, { bubbles: true })
+          type === 'input' ? new W.InputEvent('input', { bubbles: true, ...init }) : new W.Event(type, { bubbles: true })
         );
         const nativeSetter = (proto, prop) => Object.getOwnPropertyDescriptor(proto, prop).set;
 
-        if (el instanceof HTMLSelectElement) {
+        if (el instanceof W.HTMLSelectElement) {
           const opts = Array.from(el.options);
           const opt = opts.find(o => o.value === value) || opts.find(o => o.label.trim() === value.trim());
           if (!opt) throw new Error("No option with value or label " + JSON.stringify(value) + " in " + selector +
             ". Options: " + opts.map(o => JSON.stringify(o.value)).join(', '));
           el.focus();
-          nativeSetter(HTMLSelectElement.prototype, 'value').call(el, opt.value);
+          nativeSetter(W.HTMLSelectElement.prototype, 'value').call(el, opt.value);
           fire('input');
           fire('change');
           return { kind: 'select', value: opt.value };
         }
 
-        if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
+        if (el instanceof W.HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
           const v = value.trim().toLowerCase();
           let want;
           if (['true', 'on', 'yes', '1', 'checked'].includes(v)) want = true;
@@ -498,9 +1073,9 @@ export class BrowserEngine {
           return { kind: el.type, value: el.checked };
         }
 
-        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        if (el instanceof W.HTMLInputElement || el instanceof W.HTMLTextAreaElement) {
           if (el.readOnly) throw new Error("Element is read-only: " + selector);
-          const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+          const proto = el instanceof W.HTMLTextAreaElement ? W.HTMLTextAreaElement.prototype : W.HTMLInputElement.prototype;
           el.focus();
           nativeSetter(proto, 'value').call(el, value);
           fire('input', { inputType: 'insertText', data: value });
@@ -509,20 +1084,20 @@ export class BrowserEngine {
             throw new Error("The " + (el.type || 'input') + " " + selector + " did not accept " + JSON.stringify(value) +
               " (its value is now " + JSON.stringify(el.value) + ")");
           }
-          return { kind: el instanceof HTMLTextAreaElement ? 'textarea' : 'input[' + el.type + ']', value: el.value };
+          return { kind: el instanceof W.HTMLTextAreaElement ? 'textarea' : 'input[' + el.type + ']', value: el.value };
         }
 
         if (el.isContentEditable) {
           el.focus();
-          const range = document.createRange();
+          const range = el.ownerDocument.createRange();
           range.selectNodeContents(el);
-          const sel = window.getSelection();
+          const sel = W.getSelection();
           sel.removeAllRanges();
           sel.addRange(range);
           // insertText replaces the selection and fires beforeinput/input like typing.
           const inserted = value === ''
-            ? document.execCommand('delete', false)
-            : document.execCommand('insertText', false, value);
+            ? el.ownerDocument.execCommand('delete', false)
+            : el.ownerDocument.execCommand('insertText', false, value);
           if (!inserted || el.textContent !== value) {
             el.textContent = value;
             fire('input', { inputType: 'insertText', data: value });
@@ -532,26 +1107,32 @@ export class BrowserEngine {
 
         throw new Error("Element can't be filled: " + selector + " is a <" + el.tagName.toLowerCase() +
           ">, not an input, textarea, select or contenteditable element");
-      })()
-    `;
+    `);
         return await this.evaluate(script);
     }
-    async tagElements() {
-        const script = `
-      (() => {
-        document.querySelectorAll('.btool-badge').forEach(e => e.remove());
-        document.querySelectorAll('[data-btool-id]').forEach(e => e.removeAttribute('data-btool-id'));
+    /**
+     * Number the visible interactive elements (data-btool-id plus a badge) and list them.
+     * Reaches into open shadow roots and same-origin iframes; IDs are unique across all of them
+     * and work with click/fill/type. `where` says when an element is in an iframe or shadow tree.
+     */
+    async tagElements(options = {}) {
+        const badges = options.badges !== false;
+        const script = withDeepDom(`
+      __findAll('.btool-badge').forEach(e => e.remove());
+      __findAll('[data-btool-id]').forEach(e => e.removeAttribute('data-btool-id'));
 
-        const candidates = Array.from(document.querySelectorAll(
-          'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="menuitem"], [onclick], summary'
-        ));
+      const SELECTOR = 'a[href], button, input, select, textarea, summary, [onclick], [contenteditable=""], [contenteditable="true"], ' +
+        ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+          'textbox', 'searchbox', 'combobox', 'slider', 'spinbutton', 'treeitem'].map((r) => '[role="' + r + '"]').join(', ');
+      const items = [];
+      let id = 1;
 
-        const items = [];
-        let id = 1;
-
-        for (const el of candidates) {
+      for (const root of __roots()) {
+        for (const el of root.querySelectorAll(SELECTOR)) {
+          if (el.type === 'hidden') continue;
+          const W = __win(el);
           const rect = el.getBoundingClientRect();
-          const style = window.getComputedStyle(el);
+          const style = W.getComputedStyle(el);
           if (rect.width === 0 || rect.height === 0 || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
             continue;
           }
@@ -561,76 +1142,129 @@ export class BrowserEngine {
           if (tag === 'a') type = 'link';
           else if (tag === 'input') type = 'input[' + (el.type || 'text') + ']';
           else if (tag === 'button' || el.getAttribute('role') === 'button') type = 'button';
+          else if (el.isContentEditable && tag !== 'textarea') type = 'contenteditable';
 
           let text = (el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
           if (text.length > 80) text = text.slice(0, 77) + '...';
 
           el.setAttribute('data-btool-id', String(id));
+          const pushItem = () => {
+            const item = { id, type, text, href: el.getAttribute('href') || undefined };
+            const where = __where(el);
+            if (where) item.where = where;
+            items.push(item);
+            id++;
+          };
 
-          const badge = document.createElement('span');
+          // The badge goes in the element's own document, so it scrolls with it.
+          if (!${badges}) { pushItem(); continue; }
+          const doc = el.ownerDocument;
+          const badge = doc.createElement('span');
           badge.className = 'btool-badge';
           badge.textContent = String(id);
-          badge.style.position = 'absolute';
-          badge.style.left = (window.scrollX + rect.left) + 'px';
-          badge.style.top = (window.scrollY + rect.top) + 'px';
-          badge.style.backgroundColor = '#ff4757';
-          badge.style.color = '#ffffff';
-          badge.style.fontSize = '11px';
-          badge.style.fontWeight = 'bold';
-          badge.style.padding = '1px 4px';
-          badge.style.borderRadius = '3px';
-          badge.style.zIndex = '2147483647';
-          badge.style.pointerEvents = 'none';
-          document.body.appendChild(badge);
-
-          items.push({
-            id,
-            type,
-            text,
-            href: el.getAttribute('href') || undefined
+          Object.assign(badge.style, {
+            position: 'absolute', left: (W.scrollX + rect.left) + 'px', top: (W.scrollY + rect.top) + 'px',
+            backgroundColor: '#ff4757', color: '#ffffff', fontSize: '11px', fontWeight: 'bold',
+            padding: '1px 4px', borderRadius: '3px', zIndex: '2147483647', pointerEvents: 'none'
           });
-          id++;
-        }
+          (doc.body || doc.documentElement).appendChild(badge);
 
-        return items;
-      })()
-    `;
+          pushItem();
+        }
+      }
+
+      return items;
+    `);
         const res = await this.evaluate(script);
         return Array.isArray(res) ? res : [];
     }
+    /**
+     * A compact accessibility tree (see a11y.ts). Interactive elements are numbered first, as by
+     * `elements` but without badges, so the tree's IDs work with click/type/fill.
+     */
+    async getA11ySnapshot() {
+        await this.tagElements({ badges: false });
+        const res = await this.evaluate(withDeepDom(`
+      const r = (() => {${A11Y_SCRIPT}})();
+      return { title: document.title, url: location.href, ...r };
+    `));
+        const tree = res?.tree ?? [];
+        let text = formatA11y(tree);
+        if (res?.truncated)
+            text += `\n... (stopped after ${res.count} nodes)`;
+        return { title: res?.title ?? '', url: res?.url ?? '', tree, text, count: res?.count ?? 0, truncated: Boolean(res?.truncated) };
+    }
+    /** Title, URL and visible text, including the text of same-origin iframes. */
     async getSnapshot() {
-        const script = `
-      (() => {
-        // Hide the numbered badges from \`elements\` while reading the text, so their numbers
-        // don't end up in the content; innerText skips display:none elements.
-        const badges = Array.from(document.querySelectorAll('.btool-badge'));
-        const saved = badges.map((b) => b.style.display);
-        badges.forEach((b) => { b.style.display = 'none'; });
-        try {
-          return {
-            title: document.title,
-            url: window.location.href,
-            content: document.body ? document.body.innerText : ""
-          };
-        } finally {
-          badges.forEach((b, i) => { b.style.display = saved[i]; });
+        const script = withDeepDom(`
+      // Hide the numbered badges from \`elements\` while reading the text, so their numbers
+      // don't end up in the content; innerText skips display:none elements.
+      const badges = __findAll('.btool-badge');
+      const saved = badges.map((b) => b.style.display);
+      badges.forEach((b) => { b.style.display = 'none'; });
+      try {
+        let content = document.body ? document.body.innerText : "";
+        for (const root of __roots()) {
+          if (root === document || root.nodeType !== 9 || !root.body) continue;
+          const frame = root.defaultView && root.defaultView.frameElement;
+          const text = root.body.innerText.trim();
+          if (text) content += "\\n\\n--- iframe " + ((frame && (frame.getAttribute('src') || frame.name)) || root.URL) + " ---\\n" + text;
         }
-      })()
-    `;
+        return { title: document.title, url: window.location.href, content };
+      } finally {
+        badges.forEach((b, i) => { b.style.display = saved[i]; });
+      }
+    `);
         return await this.evaluate(script);
     }
-    async captureScreenshot(outputPath) {
+    /**
+     * Capture a PNG. By default the viewport; `fullPage` captures the whole document, and
+     * `selector` (CSS or a btool element ID) just that element's box, scrolled into view.
+     */
+    async captureScreenshot(outputPath, options = {}) {
+        if (options.fullPage && options.selector)
+            throw new Error('Use either fullPage or selector, not both');
+        // In document (CSS pixel) coordinates.
+        let clip = null;
+        if (options.selector) {
+            clip = await this.evaluate(withDeepDom(`
+        const sel = ${JSON.stringify(toSelector(options.selector))};
+        const el = __find(sel);
+        if (!el) throw new Error("Element not found: " + sel);
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) throw new Error("Element has no size, so there is nothing to capture: " + sel);
+        const o = __offset(el);
+        return { x: r.left + o.x + window.scrollX, y: r.top + o.y + window.scrollY, width: r.width, height: r.height };
+      `));
+        }
+        else if (options.fullPage) {
+            clip = await this.evaluate(`(() => {
+        const d = document.documentElement, b = document.body || d;
+        return {
+          x: 0, y: 0,
+          width: Math.max(d.scrollWidth, b.scrollWidth, d.clientWidth),
+          height: Math.max(d.scrollHeight, b.scrollHeight, d.clientHeight)
+        };
+      })()`);
+        }
         let base64Data;
         if (this.bidi && this.currentContextId) {
-            const result = await this.bidi.send('browsingContext.captureScreenshot', {
-                context: this.currentContextId
-            });
+            const params = { context: this.currentContextId };
+            if (clip) {
+                params.origin = 'document';
+                params.clip = { type: 'box', ...clip };
+            }
+            const result = await this.bidi.send('browsingContext.captureScreenshot', params);
             base64Data = result?.data;
         }
         else if (this.cdp) {
-            const result = await this.cdp.send('Page.captureScreenshot', {
-                format: 'png'
-            });
+            const params = { format: 'png' };
+            if (clip) {
+                params.clip = { ...clip, scale: 1 };
+                params.captureBeyondViewport = true;
+            }
+            const result = await this.cdp.send('Page.captureScreenshot', params);
             base64Data = result?.data;
         }
         else {
@@ -639,9 +1273,10 @@ export class BrowserEngine {
         if (!base64Data) {
             throw new Error('Failed to retrieve screenshot data from browser');
         }
+        const bytes = Buffer.from(base64Data, 'base64');
         const targetPath = outputPath ? path.resolve(outputPath) : path.join(os.tmpdir(), `btool-screenshot-${Date.now()}.png`);
-        await fs.writeFile(targetPath, Buffer.from(base64Data, 'base64'));
-        return { path: targetPath, base64: base64Data };
+        await fs.writeFile(targetPath, bytes);
+        return { path: targetPath, base64: base64Data, ...pngSize(bytes) };
     }
     async getCookies() {
         if (this.bidi) {
@@ -693,17 +1328,11 @@ export class BrowserEngine {
         }
         return loaded;
     }
-    getLogs(clear = false) {
-        const copy = [...this.consoleLogs];
-        if (clear)
-            this.consoleLogs = [];
-        return copy;
+    getLogs(clear = false, errorsOnly = false) {
+        return this.capture.getLogs(clear, errorsOnly);
     }
-    getNetwork(clear = false) {
-        const copy = [...this.networkEvents];
-        if (clear)
-            this.networkEvents = [];
-        return copy;
+    getNetwork(clear = false, failedOnly = false) {
+        return this.capture.getNetwork(clear, failedOnly);
     }
     /**
      * SIGTERM the browser's process group and wait for it to exit (SIGKILL after a grace
@@ -762,5 +1391,9 @@ export class BrowserEngine {
         }
         this.currentContextId = null;
         this.activeBrowser = null;
+        this.debugPort = null;
+        this.tabOrder = [];
+        this.cdpSessions.clear();
+        this.frameParent.clear();
     }
 }

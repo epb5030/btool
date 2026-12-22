@@ -30,11 +30,17 @@ export declare class CDPClient {
     constructor(wsUrl: string, defaultTimeoutMs?: number);
     static discoverWebSocketUrl(port: number): Promise<string>;
     connect(timeoutMs?: number): Promise<void>;
+    /** The page target the client is attached to (see attachToPage / useSession). */
+    targetId: string | null;
     /**
      * Attach to an existing page target (creating one if none exists) using a
      * flattened session, so Page/Runtime/DOM/Network commands work.
      */
     attachToPage(): Promise<string>;
+    /** Open a flattened session to a target without switching to it. */
+    attachToTarget(targetId: string): Promise<string>;
+    /** Route commands, and page events, to this session from now on (switching tabs). */
+    useSession(targetId: string, sessionId: string): void;
     send(method: string, params?: Record<string, any>, options?: {
         timeoutMs?: number;
         browserLevel?: boolean;
