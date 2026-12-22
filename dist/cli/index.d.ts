@@ -1,4 +1,7 @@
-/** The first value flag that is the last argument (so has no value), if any. */
+/**
+ * The value flag left without a value at the end of the line, if any. Only the command's own
+ * flags count, so text that looks like a flag (type '#q' -t) is still text.
+ */
 export declare function flagMissingValue(args: string[]): string | undefined;
 export declare function handleCLI(args: string[]): Promise<void>;
 export declare function formatTabs(tabs: Array<{

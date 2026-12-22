@@ -10,16 +10,24 @@ function daemonLog(msg) {
     // The daemon's stderr is the log file: keep it from growing without limit while it runs.
     rotateLogIfLarge(logPath());
 }
-/** Flags that take a value. */
-const VALUE_FLAGS = new Set(['--browser', '--profile', '--port', '-o', '--output', '--selector', '-s', '--wait-for', '-w',
-    '--delay', '--on', '--timeout', '-t', '--text', '--url', '--gone', '--cwd']);
-/** The first value flag that is the last argument (so has no value), if any. */
+/** The flags that take a value, per command (only these are parsed as flags there). */
+const VALUE_FLAGS = {
+    start: ['--browser', '--profile', '--port'],
+    screenshot: ['-o', '--output', '--selector', '-s'],
+    click: ['--wait-for', '-w'],
+    type: ['--delay'],
+    press: ['--on'],
+    wait: ['--timeout', '-t', '--text', '--url', '--gone']
+    // not exec: its options come before the command, so a trailing -t is the command's own flag
+};
+/**
+ * The value flag left without a value at the end of the line, if any. Only the command's own
+ * flags count, so text that looks like a flag (type '#q' -t) is still text.
+ */
 export function flagMissingValue(args) {
-    // exec and eval take the rest of the line as their argument, flags included.
-    if (args[0] === 'exec' || args[0] === 'eval')
-        return undefined;
+    const flags = VALUE_FLAGS[args[0]];
     const last = args[args.length - 1];
-    return args.length > 1 && VALUE_FLAGS.has(last) ? last : undefined;
+    return flags && args.length > 1 && flags.includes(last) ? last : undefined;
 }
 export async function handleCLI(args) {
     const command = args[0];

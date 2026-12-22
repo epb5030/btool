@@ -236,5 +236,11 @@ describe('CLI flag values', () => {
     assert.strictEqual(flagMissingValue(['wait', '--network-idle']), undefined); // its value is optional
     // exec and eval take everything after them literally.
     assert.strictEqual(flagMissingValue(['exec', 'grep', '-o']), undefined);
+    assert.strictEqual(flagMissingValue(['exec', 'sort', '-t']), undefined);
+    // Text that looks like another command's flag is still text.
+    assert.strictEqual(flagMissingValue(['type', '#q', '-t']), undefined);
+    assert.strictEqual(flagMissingValue(['fill', '#q', '--url']), undefined);
+    assert.strictEqual(flagMissingValue(['press', '-s']), undefined);
+    assert.strictEqual(flagMissingValue(['press', 'Enter', '--on']), '--on');
   });
 });
