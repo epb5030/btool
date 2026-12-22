@@ -90,6 +90,19 @@ export declare class BrowserEngine {
     static readonly BINARY_CANDIDATES: Record<BrowserType, string[]>;
     static findBinary(type: BrowserType): string;
     private launching;
+    private closing;
+    private lost;
+    /** Called when the browser goes away on its own after startup (closed, crashed or killed). */
+    onBrowserLost?: (reason: string) => void;
+    /** Why the last session ended on its own, until the next start. */
+    get lostReason(): string | null;
+    private notConnected;
+    /**
+     * After startup, nothing else notices the browser exiting or its debugging connection
+     * dropping. Without this the session kept looking active: every command failed, start
+     * refused, and the temp profile stayed in /tmp until stop.
+     */
+    private watchBrowser;
     /** True while a browser is running or being started. */
     get isActive(): boolean;
     launch(options: LaunchOptions): Promise<void>;
@@ -280,4 +293,5 @@ export declare class BrowserEngine {
      */
     private static terminate;
     close(): Promise<void>;
+    private closeNow;
 }

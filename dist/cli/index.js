@@ -545,6 +545,8 @@ export async function handleCLI(args) {
             const res = await DaemonClient.send({ action: 'status' });
             if (res.success) {
                 console.log(`Active browser: ${res.data.activeBrowser || 'None'}${res.data.port ? ` (debugging port ${res.data.port})` : ''}`);
+                if (!res.data.activeBrowser && res.data.lost)
+                    console.log(`Last session ended: ${res.data.lost}`);
                 if (res.data.pid)
                     console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
                 console.log(`Log: ${logPath()}`);

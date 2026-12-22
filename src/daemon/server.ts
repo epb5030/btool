@@ -56,6 +56,7 @@ export class DaemonServer {
   constructor(options: DaemonServerOptions = {}) {
     this.socket = options.socket ?? socketPath();
     this.log = options.log ?? (() => {});
+    this.engine.onBrowserLost = (reason) => this.log(`browser lost: ${reason}; session cleaned up`);
   }
 
   /** Stop listening and remove the socket file; already-open connections can still be answered. */
@@ -261,7 +262,7 @@ export class DaemonServer {
           return { success: true, data: res };
         }
         case 'status': {
-          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket } };
+          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason } };
         }
         case 'wait-for': {
           const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};

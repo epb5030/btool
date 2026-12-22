@@ -132,6 +132,37 @@ export class BrowserEngine {
         throw new Error(`Could not find a ${type} executable. Looked for: ${candidates.join(', ')}`);
     }
     launching = false;
+    closing = false;
+    lost = null;
+    /** Called when the browser goes away on its own after startup (closed, crashed or killed). */
+    onBrowserLost;
+    /** Why the last session ended on its own, until the next start. */
+    get lostReason() {
+        return this.lost;
+    }
+    notConnected() {
+        return new Error(this.lost
+            ? `No active browser connection: ${this.lost}. Start it again with btool start (MCP: browser_start).`
+            : 'No active browser connection');
+    }
+    /**
+     * After startup, nothing else notices the browser exiting or its debugging connection
+     * dropping. Without this the session kept looking active: every command failed, start
+     * refused, and the temp profile stayed in /tmp until stop.
+     */
+    watchBrowser(child, browser) {
+        const gone = (why) => {
+            if (this.closing || this.launching || this.process !== child)
+                return;
+            this.lost = `${browser} ${why}`;
+            this.onBrowserLost?.(this.lost);
+            this.close().catch(() => { });
+        };
+        child.once('exit', (code, signal) => gone(`exited (${signal ? `signal ${signal}` : `exit code ${code}`})`));
+        const client = this.bidi ?? this.cdp;
+        if (client)
+            client.onClose = () => gone('closed its debugging connection');
+    }
     /** True while a browser is running or being started. */
     get isActive() {
         return this.launching || this.process !== null || this.bidi !== null || this.cdp !== null;
@@ -144,6 +175,7 @@ export class BrowserEngine {
             await this.close();
         }
         this.launching = true;
+        this.lost = null;
         this.capture.reset();
         try {
             await this.doLaunch(options);
@@ -233,6 +265,7 @@ export class BrowserEngine {
         finally {
             startupWatch.stop?.();
         }
+        this.watchBrowser(child, browser);
     }
     /**
      * The WebSocket URL a browser prints on stderr once its remote agent listens:
@@ -424,7 +457,7 @@ export class BrowserEngine {
                 return { index: i + 1, id, url: t.url, title: t.title, active: id === this.cdp.targetId, ...(t.openerId ? { opener: t.openerId } : {}) };
             });
         }
-        throw new Error('No active browser connection');
+        throw this.notConnected();
     }
     /** Sort ids by when btool saw them open; ones it missed go last. */
     ordered(ids) {
@@ -486,7 +519,7 @@ export class BrowserEngine {
             }
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
         return (await this.listTabs()).find((t) => t.id === tab.id) ?? { ...tab, active: true };
     }
@@ -502,7 +535,7 @@ export class BrowserEngine {
             id = res.targetId;
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
         if (!this.tabOrder.includes(id))
             this.tabOrder.push(id);
@@ -585,7 +618,7 @@ export class BrowserEngine {
             await this.navigateCdp(this.cdp, formattedUrl);
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
     }
     /**
@@ -654,7 +687,7 @@ export class BrowserEngine {
             return result?.result?.value;
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
     }
     /**
@@ -911,13 +944,13 @@ export class BrowserEngine {
     }
     async dispatchCdp(calls) {
         if (!this.cdp)
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         for (const c of calls)
             await this.cdp.send(c.method, c.params);
     }
     async performBiDi(actions) {
         if (!this.bidi || !this.currentContextId)
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         await this.bidi.send('input.performActions', { context: this.currentContextId, actions });
     }
     async waitForSelector(selector, timeoutMs = 30000) {
@@ -948,7 +981,7 @@ export class BrowserEngine {
             let met = false;
             if (kind === 'networkIdleMs') {
                 if (!this.isActive)
-                    throw new Error('No active browser connection');
+                    throw this.notConnected();
                 // Only the current tab's requests: a background tab that keeps polling isn't this page.
                 const inFlight = this.bidi
                     ? this.capture.inFlight((ctx) => ctx === undefined || this.topContext(ctx) === this.currentContextId)
@@ -1268,7 +1301,7 @@ export class BrowserEngine {
             base64Data = result?.data;
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
         if (!base64Data) {
             throw new Error('Failed to retrieve screenshot data from browser');
@@ -1368,6 +1401,15 @@ export class BrowserEngine {
         }
     }
     async close() {
+        this.closing = true;
+        try {
+            await this.closeNow();
+        }
+        finally {
+            this.closing = false;
+        }
+    }
+    async closeNow() {
         if (this.bidi) {
             this.bidi.close();
             this.bidi = null;

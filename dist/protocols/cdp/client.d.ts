@@ -26,6 +26,8 @@ export declare class CDPClient {
     private messageId;
     private pendingRequests;
     private eventHandlers;
+    /** Called when the connection closes on its own (not through close()). */
+    onClose?: () => void;
     sessionId: string | null;
     constructor(wsUrl: string, defaultTimeoutMs?: number);
     static discoverWebSocketUrl(port: number): Promise<string>;
