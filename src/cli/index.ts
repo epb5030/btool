@@ -1,9 +1,14 @@
-import { spawn } from 'node:child_process';
+import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
+import { logPath, socketPath } from '../daemon/paths.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
-import { sweepStaleDirs } from '../engine/sweep.js';
+
+/** A timestamped line on stderr, which the spawned daemon sends to its log file. */
+function daemonLog(msg: string): void {
+  process.stderr.write(`${new Date().toISOString()} ${msg}\n`);
+}
 
 export async function handleCLI(args: string[]): Promise<void> {
   const command = args[0];
@@ -15,9 +20,9 @@ export async function handleCLI(args: string[]): Promise<void> {
 
   // Internal daemon runner
   if (command === '__daemon__') {
-    const server = new DaemonServer();
+    const server = new DaemonServer({ log: daemonLog });
     // Close the browser on SIGTERM/SIGINT/SIGHUP or a crash. No stdin watch: the daemon's stdin is /dev/null.
-    installShutdownHandlers({ cleanup: () => server.cleanup() });
+    installShutdownHandlers({ cleanup: () => server.cleanup(), log: daemonLog });
     await server.start();
     return;
   }
@@ -50,23 +55,12 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       }
 
-      if (!DaemonClient.isRunning()) {
-        // A live daemon may still be using an old profile.
-        await sweepStaleDirs({ log: (msg) => console.log(msg) });
-
-        // Spawn background daemon process
-        const binPath = process.argv[1];
-        const child = spawn(process.execPath, [binPath, '__daemon__'], {
-          detached: true,
-          stdio: 'ignore'
-        });
-        child.unref();
-
-        // Wait for daemon socket
-        let retries = 20;
-        while (retries-- > 0 && !DaemonClient.isRunning()) {
-          await new Promise((r) => setTimeout(r, 100));
-        }
+      try {
+        // Spawns the daemon if needed, recovering from a stale socket left by a crashed one.
+        await DaemonClient.ensureRunning({ log: (msg) => console.log(msg) });
+      } catch (err: any) {
+        console.error(`✗ Error: ${err.message}`);
+        process.exit(1);
       }
 
       const res = await DaemonClient.send({
@@ -354,22 +348,29 @@ export async function handleCLI(args: string[]): Promise<void> {
     }
 
     case 'status': {
-      if (!DaemonClient.isRunning()) {
-        console.log('No btool daemon running.');
+      const state = await DaemonClient.probe();
+      if (state !== 'running') {
+        console.log(describeNotRunning(state));
+        if (state === 'unresponsive') process.exit(1);
         return;
       }
       const res = await DaemonClient.send({ action: 'status' });
       if (res.success) {
         console.log(`Active browser: ${res.data.activeBrowser || 'None'}`);
+        if (res.data.pid) console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
+        console.log(`Log: ${logPath()}`);
       } else {
         console.error(`✗ Error: ${res.error}`);
+        process.exit(1);
       }
       break;
     }
 
     case 'stop': {
-      if (!DaemonClient.isRunning()) {
-        console.log('Daemon is not running.');
+      const state = await DaemonClient.probe();
+      if (state !== 'running') {
+        console.log(describeNotRunning(state));
+        if (state === 'unresponsive') process.exit(1);
         return;
       }
       const res = await DaemonClient.send({ action: 'stop' });
@@ -377,6 +378,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.log('✓ Stopped session and browser.');
       } else {
         console.error(`✗ Error: ${res.error}`);
+        process.exit(1);
       }
       break;
     }
@@ -389,6 +391,23 @@ export async function handleCLI(args: string[]): Promise<void> {
 }
 
 const BROWSERS = ['zen', 'firefox', 'brave'] as const;
+
+/** For status/stop when no daemon answers; removes a stale socket so the next start is clean. */
+function describeNotRunning(state: 'unresponsive' | 'stale' | 'absent'): string {
+  const socket = socketPath();
+  if (state === 'unresponsive') {
+    return `✗ Something holds ${socket} but does not answer. See ${logPath()}.`;
+  }
+  if (state === 'stale') {
+    try {
+      fs.unlinkSync(socket);
+    } catch {
+      // already gone
+    }
+    return `No btool daemon running (removed a stale socket left by one that exited; its log: ${logPath()}).`;
+  }
+  return 'No btool daemon running.';
+}
 
 function parsePort(value: string): number {
   const n = Number(value);
@@ -433,6 +452,9 @@ USAGE:
 
 ENVIRONMENT:
   BTOOL_SWEEP_DIRS   Extra directories (separated like PATH) to clean of stale btool-* dirs on start
+  BTOOL_SOCKET       Daemon socket (default ~/.btool.sock; created 0600)
+  BTOOL_LOG          Daemon log file (default $XDG_STATE_HOME/btool/daemon.log, else
+                     ~/.local/state/btool/daemon.log)
 
 EXAMPLES:
   btool start --browser zen

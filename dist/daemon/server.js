@@ -1,14 +1,20 @@
 import * as net from 'node:net';
 import * as fs from 'node:fs';
-import * as path from 'node:path';
-import * as os from 'node:os';
 import { BrowserEngine } from '../engine/browser.js';
 import { ShellRunner } from '../engine/shell.js';
-export const SOCKET_PATH = path.join(os.homedir(), '.btool.sock');
+import { socketPath } from './paths.js';
+import { probeDaemon } from './client.js';
+export { socketPath };
 export class DaemonServer {
     engine = new BrowserEngine();
     server = null;
     stopping = false;
+    socket;
+    log;
+    constructor(options = {}) {
+        this.socket = options.socket ?? socketPath();
+        this.log = options.log ?? (() => { });
+    }
     /** Stop listening and remove the socket file; already-open connections can still be answered. */
     releaseSocket() {
         if (this.server) {
@@ -16,16 +22,21 @@ export class DaemonServer {
             this.server = null;
         }
         try {
-            fs.unlinkSync(SOCKET_PATH);
+            fs.unlinkSync(this.socket);
         }
         catch {
             // already gone
         }
     }
     async start() {
-        if (fs.existsSync(SOCKET_PATH)) {
+        // Never take over a socket another daemon is still answering on; only clear a stale one.
+        const state = await probeDaemon(this.socket);
+        if (state === 'running' || state === 'unresponsive') {
+            throw new Error(`Another btool daemon is already listening on ${this.socket}`);
+        }
+        if (state === 'stale') {
             try {
-                fs.unlinkSync(SOCKET_PATH);
+                fs.unlinkSync(this.socket);
             }
             catch {
                 // ignore
@@ -52,7 +63,10 @@ export class DaemonServer {
                             this.stopping = true;
                             this.releaseSocket();
                         }
+                        const started = Date.now();
                         const res = await this.handleRequest(req);
+                        if (req.action !== 'status')
+                            this.log(`${req.action} ${res.success ? 'ok' : `failed: ${res.error}`} (${Date.now() - started}ms)`);
                         socket.write(JSON.stringify(res) + '\n', () => {
                             if (req.action === 'stop')
                                 void this.shutdown();
@@ -64,11 +78,24 @@ export class DaemonServer {
                 }
             });
         });
-        return new Promise((resolve) => {
-            this.server.listen(SOCKET_PATH, () => {
-                resolve();
-            });
+        // The daemon runs `exec` (arbitrary shell commands), so only this user may connect,
+        // whatever the umask. The socket file is created inside listen(), so a umask of 0177
+        // set around that call makes it 0600 from the start; chmod afterwards as a backstop.
+        await new Promise((resolve, reject) => {
+            this.server.once('error', reject);
+            const previous = process.umask(0o177);
+            try {
+                this.server.listen(this.socket, () => {
+                    this.server.off('error', reject);
+                    resolve();
+                });
+            }
+            finally {
+                process.umask(previous);
+            }
         });
+        fs.chmodSync(this.socket, 0o600);
+        this.log(`listening on ${this.socket} (pid ${process.pid})`);
     }
     async handleRequest(req) {
         try {
@@ -134,7 +161,7 @@ export class DaemonServer {
                     return { success: true, data: res };
                 }
                 case 'status': {
-                    return { success: true, data: { activeBrowser: this.engine.activeBrowser } };
+                    return { success: true, data: { activeBrowser: this.engine.activeBrowser, pid: process.pid, socket: this.socket } };
                 }
                 case 'wait-for': {
                     const { selector, timeout = 30000 } = req.payload || {};

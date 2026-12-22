@@ -164,9 +164,10 @@ export class BrowserEngine {
       if (headless) args.push('--headless');
       args.push('--no-remote');
       args.push('--profile', profileDir);
+      // No --remote-allow-hosts/--remote-allow-origins: Firefox then accepts only connections
+      // to localhost with no Origin header (what btool's own WebSocket sends), so web pages
+      // can't reach the remote agent. '*' let any origin drive the browser.
       args.push('--remote-debugging-port', port.toString());
-      args.push('--remote-allow-origins', '*');
-      args.push('--remote-allow-hosts', '*');
     } else if (browser === 'brave') {
       if (headless) args.push('--headless=new');
       args.push(`--user-data-dir=${profileDir}`);
