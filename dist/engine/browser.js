@@ -8,6 +8,7 @@ import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
 import { Capture } from './capture.js';
 import { withDeepDom } from './dom.js';
+import { A11Y_SCRIPT, formatA11y } from './a11y.js';
 import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
 function deserializeBiDiValue(remoteValue) {
     if (!remoteValue || typeof remoteValue !== 'object')
@@ -1065,13 +1066,15 @@ export class BrowserEngine {
      * Reaches into open shadow roots and same-origin iframes; IDs are unique across all of them
      * and work with click/fill/type. `where` says when an element is in an iframe or shadow tree.
      */
-    async tagElements() {
+    async tagElements(options = {}) {
+        const badges = options.badges !== false;
         const script = withDeepDom(`
       __findAll('.btool-badge').forEach(e => e.remove());
       __findAll('[data-btool-id]').forEach(e => e.removeAttribute('data-btool-id'));
 
-      const SELECTOR = 'a[href], button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], ' +
-        '[role="menuitem"], [role="tab"], [role="switch"], [role="option"], [contenteditable=""], [contenteditable="true"], [onclick], summary';
+      const SELECTOR = 'a[href], button, input, select, textarea, summary, [onclick], [contenteditable=""], [contenteditable="true"], ' +
+        ['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
+          'textbox', 'searchbox', 'combobox', 'slider', 'spinbutton', 'treeitem'].map((r) => '[role="' + r + '"]').join(', ');
       const items = [];
       let id = 1;
 
@@ -1096,8 +1099,16 @@ export class BrowserEngine {
           if (text.length > 80) text = text.slice(0, 77) + '...';
 
           el.setAttribute('data-btool-id', String(id));
+          const pushItem = () => {
+            const item = { id, type, text, href: el.getAttribute('href') || undefined };
+            const where = __where(el);
+            if (where) item.where = where;
+            items.push(item);
+            id++;
+          };
 
           // The badge goes in the element's own document, so it scrolls with it.
+          if (!${badges}) { pushItem(); continue; }
           const doc = el.ownerDocument;
           const badge = doc.createElement('span');
           badge.className = 'btool-badge';
@@ -1109,11 +1120,7 @@ export class BrowserEngine {
           });
           (doc.body || doc.documentElement).appendChild(badge);
 
-          const item = { id, type, text, href: el.getAttribute('href') || undefined };
-          const where = __where(el);
-          if (where) item.where = where;
-          items.push(item);
-          id++;
+          pushItem();
         }
       }
 
@@ -1121,6 +1128,22 @@ export class BrowserEngine {
     `);
         const res = await this.evaluate(script);
         return Array.isArray(res) ? res : [];
+    }
+    /**
+     * A compact accessibility tree (see a11y.ts). Interactive elements are numbered first, as by
+     * `elements` but without badges, so the tree's IDs work with click/type/fill.
+     */
+    async getA11ySnapshot() {
+        await this.tagElements({ badges: false });
+        const res = await this.evaluate(withDeepDom(`
+      const r = (() => {${A11Y_SCRIPT}})();
+      return { title: document.title, url: location.href, ...r };
+    `));
+        const tree = res?.tree ?? [];
+        let text = formatA11y(tree);
+        if (res?.truncated)
+            text += `\n... (stopped after ${res.count} nodes)`;
+        return { title: res?.title ?? '', url: res?.url ?? '', tree, text, count: res?.count ?? 0, truncated: Boolean(res?.truncated) };
     }
     /** Title, URL and visible text, including the text of same-origin iframes. */
     async getSnapshot() {

@@ -87,6 +87,29 @@ describe('MCP tools go through the backend', () => {
     assert.strictEqual(body(b).error, 'socket gone');
   });
 
+  test('browser_snapshot with a11y returns the tree as text; browser_tabs maps actions', async () => {
+    const { backend, requests } = fakeBackend({
+      snapshot: { success: true, data: { title: 'T', url: 'u', text: '- main\n  - button "Go" [1]', count: 2, truncated: false } },
+      tabs: { success: true, data: { tabs: [{ index: 1, id: 'A', url: 'u', title: 'T', active: true }], followPopups: false } }
+    });
+    const client = await connect(backend);
+    const a: any = await client.callTool({ name: 'browser_snapshot', arguments: { a11y: true } });
+    assert.strictEqual(a.content[0].text, 'T — u\n\n- main\n  - button "Go" [1]');
+    assert.deepStrictEqual(requests[0].payload, { a11y: true });
+
+    const l: any = await client.callTool({ name: 'browser_tabs', arguments: {} });
+    assert.strictEqual(body(l).tabs[0].id, 'A');
+    await client.callTool({ name: 'browser_tabs', arguments: { action: 'switch', tab: 2 } });
+    await client.callTool({ name: 'browser_tabs', arguments: { action: 'new', url: 'https://x/' } });
+    await client.callTool({ name: 'browser_tabs', arguments: { action: 'follow', follow: true } });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(requests.slice(1).map((r) => [r.action, r.payload ?? null]))), [
+      ['tabs', null],
+      ['tab', { op: 'switch', ref: 2 }],
+      ['tab', { op: 'new', url: 'https://x/' }],
+      ['tab', { op: 'follow', follow: true }]
+    ]);
+  });
+
   test('browser_screenshot returns the image as image content, not base64 in JSON', async () => {
     const { backend, requests } = fakeBackend({ screenshot: { success: true, data: { path: '/t/s.png', width: 3, height: 2, base64: 'QUJD' } } });
     const client = await connect(backend);

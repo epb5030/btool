@@ -91,12 +91,19 @@ export async function handleCLI(args) {
             break;
         }
         case 'snapshot': {
-            const res = await DaemonClient.send({ action: 'snapshot' });
+            const a11y = args.includes('--a11y');
+            const json = args.includes('--json');
+            const res = await DaemonClient.send({ action: 'snapshot', payload: { a11y, json } });
             if (res.success) {
-                const { title, url, content } = res.data;
-                console.log(`=== ${title} ===`);
-                console.log(`URL: ${url}\n`);
-                console.log(content);
+                if (json) {
+                    console.log(JSON.stringify(res.data, null, 2));
+                }
+                else {
+                    const { title, url } = res.data;
+                    console.log(`=== ${title} ===`);
+                    console.log(`URL: ${url}\n`);
+                    console.log(a11y ? res.data.text : res.data.content);
+                }
             }
             else {
                 console.error(`✗ Error: ${res.error}`);
@@ -623,7 +630,7 @@ Targeting Zen Browser, Firefox, and Brave with CLI Execution
 USAGE:
   btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>] [--restart]
   btool navigate <url>
-  btool snapshot
+  btool snapshot [--a11y] [--json]
   btool elements
   btool screenshot [-o <path>] [--full-page | --selector <selector|id>]
   btool cookies [get | save <path> | load <path>]

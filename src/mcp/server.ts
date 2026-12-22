@@ -77,10 +77,14 @@ export function createMcpServer(backend: Backend): McpServer {
 
   register({
     name: 'browser_snapshot',
-    description: 'Get current page title, URL, and visible text content',
-    shape: {},
-    request: () => ({ action: 'snapshot' }),
-    result: (data) => ({ title: data?.title, url: data?.url, content: data?.content })
+    description: 'Get the page title, URL and content: its visible text, or with a11y a compact accessibility tree (landmarks, headings, controls with names, states and element IDs to act on), which is smaller and keeps structure',
+    shape: {
+      a11y: z.boolean().optional().default(false).describe('Return the accessibility tree instead of the visible text')
+    },
+    request: ({ a11y }) => ({ action: 'snapshot', payload: { a11y } }),
+    result: (data, { a11y }) => a11y
+      ? [{ type: 'text', text: `${data?.title} — ${data?.url}\n\n${data?.text}` }]
+      : { title: data?.title, url: data?.url, content: data?.content }
   });
 
   register({

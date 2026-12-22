@@ -1,4 +1,5 @@
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
+import { A11yNode } from './a11y.js';
 import { MouseButton } from './input.js';
 /** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
 export declare function describeBiDiException(details: any): string;
@@ -222,13 +223,27 @@ export declare class BrowserEngine {
      * Reaches into open shadow roots and same-origin iframes; IDs are unique across all of them
      * and work with click/fill/type. `where` says when an element is in an iframe or shadow tree.
      */
-    tagElements(): Promise<Array<{
+    tagElements(options?: {
+        badges?: boolean;
+    }): Promise<Array<{
         id: number;
         type: string;
         text: string;
         href?: string;
         where?: string;
     }>>;
+    /**
+     * A compact accessibility tree (see a11y.ts). Interactive elements are numbered first, as by
+     * `elements` but without badges, so the tree's IDs work with click/type/fill.
+     */
+    getA11ySnapshot(): Promise<{
+        title: string;
+        url: string;
+        tree: A11yNode[];
+        text: string;
+        count: number;
+        truncated: boolean;
+    }>;
     /** Title, URL and visible text, including the text of same-origin iframes. */
     getSnapshot(): Promise<{
         title: string;

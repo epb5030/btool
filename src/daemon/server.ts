@@ -197,6 +197,10 @@ export class DaemonServer {
           return { success: true, data: { filled: req.payload.selector, ...result } };
         }
         case 'snapshot': {
+          if (req.payload?.a11y) {
+            const { tree, ...rest } = await this.engine.getA11ySnapshot();
+            return { success: true, data: req.payload?.json ? { ...rest, tree } : rest };
+          }
           const data = await this.engine.getSnapshot();
           return { success: true, data };
         }
