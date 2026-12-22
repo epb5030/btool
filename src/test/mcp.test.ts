@@ -193,6 +193,27 @@ describe('MCP shares the daemon with the CLI', () => {
     }
   });
 
+  test('after the daemon is stopped from the CLI, the next tool call spawns a fresh one', async () => {
+    const socket = path.join(dir, 'restopped.sock');
+    process.env.BTOOL_SOCKET = socket;
+    const backend = new DaemonBackend(() => {});
+    const client = await connect(backend);
+    await client.callTool({ name: 'system_exec', arguments: { command: 'true' } });
+    await DaemonClient.send({ action: 'stop' });
+    for (let i = 0; i < 50 && fs.existsSync(socket); i++) await new Promise((r) => setTimeout(r, 50));
+    try {
+      const res = await client.callTool({ name: 'system_exec', arguments: { command: 'echo again', cwd: '/' } });
+      assert.strictEqual(res.isError, undefined, JSON.stringify(res.content));
+      assert.strictEqual(body(res).stdout, 'again');
+      // The new daemon is ours too, so closing stops it.
+      await backend.close();
+      for (let i = 0; i < 50 && fs.existsSync(socket); i++) await new Promise((r) => setTimeout(r, 50));
+      assert.strictEqual(await probeDaemon(socket), 'absent');
+    } finally {
+      if ((await probeDaemon(socket)) === 'running') await DaemonClient.send({ action: 'stop' });
+    }
+  });
+
   test('a daemon that was already running is left alone', async () => {
     const socket = path.join(dir, 'existing.sock');
     process.env.BTOOL_SOCKET = socket;

@@ -48,6 +48,9 @@ export class DaemonBackend implements Backend {
   }
 
   async send(request: DaemonRequest, timeoutMs?: number): Promise<DaemonResponse> {
+    // The daemon may have been stopped since the last call (`btool stop`): spawn a fresh one
+    // now rather than failing this call with "Daemon is not running".
+    if (this.ready && !DaemonClient.isRunning()) this.ready = null;
     await this.ensure();
     try {
       const res = await DaemonClient.send(request, timeoutMs);
