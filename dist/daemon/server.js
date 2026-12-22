@@ -134,8 +134,10 @@ export class DaemonServer {
                     return { success: true, data };
                 }
                 case 'screenshot': {
-                    const res = await this.engine.captureScreenshot(req.payload?.path);
-                    return { success: true, data: res };
+                    const { path: target, fullPage, selector, includeData } = req.payload || {};
+                    const { base64, ...shot } = await this.engine.captureScreenshot(target, { fullPage, selector });
+                    // The image is already on disk; only send it back when asked (MCP shows it inline).
+                    return { success: true, data: includeData ? { ...shot, base64 } : shot };
                 }
                 case 'elements': {
                     const items = await this.engine.tagElements();

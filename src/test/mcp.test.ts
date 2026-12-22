@@ -87,6 +87,23 @@ describe('MCP tools go through the backend', () => {
     assert.strictEqual(body(b).error, 'socket gone');
   });
 
+  test('browser_screenshot returns the image as image content, not base64 in JSON', async () => {
+    const { backend, requests } = fakeBackend({ screenshot: { success: true, data: { path: '/t/s.png', width: 3, height: 2, base64: 'QUJD' } } });
+    const client = await connect(backend);
+    const res: any = await client.callTool({ name: 'browser_screenshot', arguments: { fullPage: true } });
+    assert.deepStrictEqual(requests[0].payload, { path: undefined, fullPage: true, selector: undefined, includeData: true });
+    assert.deepStrictEqual(res.content[0], { type: 'image', data: 'QUJD', mimeType: 'image/png' });
+    const info = JSON.parse(res.content[1].text);
+    assert.strictEqual(info.path, '/t/s.png');
+    assert.strictEqual(info.width, 3);
+    assert.strictEqual(info.base64, undefined);
+
+    const pathOnly: any = await client.callTool({ name: 'browser_screenshot', arguments: { inline: false } });
+    assert.strictEqual(requests[1].payload.includeData, false);
+    assert.strictEqual(pathOnly.content.length, 1);
+    assert.strictEqual(pathOnly.content[0].type, 'text');
+  });
+
   test('browser_status does not start a daemon when none is running', async () => {
     const { backend, requests } = fakeBackend({}, false);
     const client = await connect(backend);

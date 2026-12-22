@@ -73,6 +73,25 @@ function resolveOnPath(name: string): string | null {
 
 export type BrowserType = 'zen' | 'firefox' | 'brave';
 
+export interface ScreenshotOptions {
+  /** The whole scrollable document, not just the viewport. */
+  fullPage?: boolean;
+  /** Only this element (CSS selector or numeric btool ID from `elements`). */
+  selector?: string;
+}
+
+/** A numeric target is a btool element ID from `elements`; anything else is a CSS selector. */
+export function toSelector(target: string): string {
+  const t = target.trim();
+  return /^\d+$/.test(t) ? `[data-btool-id="${t}"]` : target;
+}
+
+/** Width and height from a PNG's IHDR chunk, if it is one. */
+export function pngSize(bytes: Buffer): { width?: number; height?: number } {
+  if (bytes.length < 24 || bytes.toString('ascii', 1, 4) !== 'PNG') return {};
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
 export interface LaunchOptions {
   browser: BrowserType;
   headless?: boolean;
@@ -410,8 +429,7 @@ export class BrowserEngine {
   }
 
   async click(target: string, waitForMs = 0): Promise<void> {
-    const isId = /^\d+$/.test(target.trim());
-    const selector = isId ? `[data-btool-id="${target.trim()}"]` : target;
+    const selector = toSelector(target);
     const script = `
       (() => {
         const el = document.querySelector(${JSON.stringify(selector)});
@@ -472,8 +490,7 @@ export class BrowserEngine {
    * (e.g. "abc" in a number input).
    */
   async fill(target: string, value: string): Promise<{ kind: string; value: string | boolean }> {
-    const isId = /^\d+$/.test(target.trim());
-    const selector = isId ? `[data-btool-id="${target.trim()}"]` : target;
+    const selector = toSelector(target);
     const script = `
       (() => {
         const selector = ${JSON.stringify(selector)};
@@ -637,18 +654,54 @@ export class BrowserEngine {
     return await this.evaluate(script);
   }
 
-  async captureScreenshot(outputPath?: string): Promise<{ path: string; base64: string }> {
-    let base64Data: string;
+  /**
+   * Capture a PNG. By default the viewport; `fullPage` captures the whole document, and
+   * `selector` (CSS or a btool element ID) just that element's box, scrolled into view.
+   */
+  async captureScreenshot(
+    outputPath?: string,
+    options: ScreenshotOptions = {}
+  ): Promise<{ path: string; base64: string; width?: number; height?: number }> {
+    if (options.fullPage && options.selector) throw new Error('Use either fullPage or selector, not both');
+    // In document (CSS pixel) coordinates.
+    let clip: { x: number; y: number; width: number; height: number } | null = null;
+    if (options.selector) {
+      clip = await this.evaluate(`(() => {
+        const sel = ${JSON.stringify(toSelector(options.selector))};
+        const el = document.querySelector(sel);
+        if (!el) throw new Error("Element not found: " + sel);
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        const r = el.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) throw new Error("Element has no size, so there is nothing to capture: " + sel);
+        return { x: r.left + window.scrollX, y: r.top + window.scrollY, width: r.width, height: r.height };
+      })()`);
+    } else if (options.fullPage) {
+      clip = await this.evaluate(`(() => {
+        const d = document.documentElement, b = document.body || d;
+        return {
+          x: 0, y: 0,
+          width: Math.max(d.scrollWidth, b.scrollWidth, d.clientWidth),
+          height: Math.max(d.scrollHeight, b.scrollHeight, d.clientHeight)
+        };
+      })()`);
+    }
 
+    let base64Data: string;
     if (this.bidi && this.currentContextId) {
-      const result = await this.bidi.send('browsingContext.captureScreenshot', {
-        context: this.currentContextId
-      });
+      const params: any = { context: this.currentContextId };
+      if (clip) {
+        params.origin = 'document';
+        params.clip = { type: 'box', ...clip };
+      }
+      const result = await this.bidi.send('browsingContext.captureScreenshot', params);
       base64Data = result?.data;
     } else if (this.cdp) {
-      const result = await this.cdp.send('Page.captureScreenshot', {
-        format: 'png'
-      });
+      const params: any = { format: 'png' };
+      if (clip) {
+        params.clip = { ...clip, scale: 1 };
+        params.captureBeyondViewport = true;
+      }
+      const result = await this.cdp.send('Page.captureScreenshot', params);
       base64Data = result?.data;
     } else {
       throw new Error('No active browser connection');
@@ -658,9 +711,10 @@ export class BrowserEngine {
       throw new Error('Failed to retrieve screenshot data from browser');
     }
 
+    const bytes = Buffer.from(base64Data, 'base64');
     const targetPath = outputPath ? path.resolve(outputPath) : path.join(os.tmpdir(), `btool-screenshot-${Date.now()}.png`);
-    await fs.writeFile(targetPath, Buffer.from(base64Data, 'base64'));
-    return { path: targetPath, base64: base64Data };
+    await fs.writeFile(targetPath, bytes);
+    return { path: targetPath, base64: base64Data, ...pngSize(bytes) };
   }
 
   async getCookies(): Promise<any[]> {

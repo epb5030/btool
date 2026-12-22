@@ -109,17 +109,24 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'screenshot': {
       let targetPath: string | undefined;
+      let fullPage = false;
+      let selector: string | undefined;
       for (let i = 1; i < args.length; i++) {
         if ((args[i] === '-o' || args[i] === '--output') && args[i + 1]) {
           targetPath = args[++i];
+        } else if (args[i] === '--full-page' || args[i] === '-f') {
+          fullPage = true;
+        } else if ((args[i] === '--selector' || args[i] === '-s') && args[i + 1]) {
+          selector = args[++i];
         } else if (!args[i].startsWith('-')) {
           targetPath = args[i];
         }
       }
 
-      const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath } });
+      const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath, fullPage, selector } });
       if (res.success) {
-        console.log(`✓ Screenshot saved: ${res.data.path}`);
+        const size = res.data.width ? ` (${res.data.width}x${res.data.height})` : '';
+        console.log(`✓ Screenshot saved: ${res.data.path}${size}`);
       } else {
         console.error(`✗ Error: ${res.error}`);
         process.exit(1);
@@ -437,7 +444,7 @@ USAGE:
   btool navigate <url>
   btool snapshot
   btool elements
-  btool screenshot [-o <path>]
+  btool screenshot [-o <path>] [--full-page | --selector <selector|id>]
   btool cookies [get | save <path> | load <path>]
   btool logs [--clear]
   btool network [--clear]

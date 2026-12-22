@@ -193,3 +193,64 @@ describe('fill', () => {
     await assert.rejects(bad.fill('#ro', 'x'), /Element is read-only: #ro/);
   });
 });
+
+describe('screenshot', () => {
+  // A 3x2 PNG header is enough for the size check; the bytes after it don't matter.
+  const png = Buffer.alloc(33);
+  png.write('\x89PNG\r\n\x1a\n', 0, 'latin1');
+  png.writeUInt32BE(3, 16);
+  png.writeUInt32BE(2, 20);
+  const box = { x: 10, y: 500, width: 30, height: 20 };
+
+  function recorder(capture: string) {
+    const calls: Array<{ method: string; params: any }> = [];
+    const send = async (method: string, params: any) => {
+      calls.push({ method, params });
+      if (method === capture) return { data: png.toString('base64') };
+      // evaluate: the element's box, or the document size
+      return method === 'script.evaluate'
+        ? { type: 'success', result: { type: 'object', value: Object.entries(box).map(([k, v]) => [k, { type: 'number', value: v }]) } }
+        : { result: { type: 'object', value: box } };
+    };
+    return { calls, send };
+  }
+
+  async function tmpFile(): Promise<string> {
+    return path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'btool-shot-')), 'x.png');
+  }
+
+  test('CDP element clip captures beyond the viewport and reports the PNG size', async () => {
+    const engine = new BrowserEngine();
+    const r = recorder('Page.captureScreenshot');
+    (engine as any).cdp = { send: r.send };
+    const file = await tmpFile();
+    const res = await engine.captureScreenshot(file, { selector: '4' });
+    assert.deepStrictEqual({ width: res.width, height: res.height }, { width: 3, height: 2 });
+    assert.match(r.calls[0].params.expression, /data-btool-id=\\"4\\"/, 'numeric targets are element IDs');
+    assert.deepStrictEqual(r.calls[1].params, { format: 'png', clip: { ...box, scale: 1 }, captureBeyondViewport: true });
+    assert.deepStrictEqual(await fs.readFile(file), png);
+    await fs.rm(path.dirname(file), { recursive: true });
+  });
+
+  test('BiDi full page uses a document-origin box clip', async () => {
+    const engine = new BrowserEngine();
+    const r = recorder('browsingContext.captureScreenshot');
+    (engine as any).bidi = { send: r.send };
+    (engine as any).currentContextId = 'ctx';
+    const file = await tmpFile();
+    await engine.captureScreenshot(file, { fullPage: true });
+    assert.deepStrictEqual(r.calls[1].params, { context: 'ctx', origin: 'document', clip: { type: 'box', ...box } });
+    await fs.rm(path.dirname(file), { recursive: true });
+  });
+
+  test('the viewport is captured without a clip, and fullPage + selector is refused', async () => {
+    const engine = new BrowserEngine();
+    const r = recorder('Page.captureScreenshot');
+    (engine as any).cdp = { send: r.send };
+    const file = await tmpFile();
+    await engine.captureScreenshot(file);
+    assert.deepStrictEqual(r.calls, [{ method: 'Page.captureScreenshot', params: { format: 'png' } }]);
+    await assert.rejects(engine.captureScreenshot(file, { fullPage: true, selector: 'p' }), /either fullPage or selector/);
+    await fs.rm(path.dirname(file), { recursive: true });
+  });
+});

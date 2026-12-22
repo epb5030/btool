@@ -2,6 +2,19 @@
 export declare function describeBiDiException(details: any): string;
 export declare function describeCDPException(details: any): string;
 export type BrowserType = 'zen' | 'firefox' | 'brave';
+export interface ScreenshotOptions {
+    /** The whole scrollable document, not just the viewport. */
+    fullPage?: boolean;
+    /** Only this element (CSS selector or numeric btool ID from `elements`). */
+    selector?: string;
+}
+/** A numeric target is a btool element ID from `elements`; anything else is a CSS selector. */
+export declare function toSelector(target: string): string;
+/** Width and height from a PNG's IHDR chunk, if it is one. */
+export declare function pngSize(bytes: Buffer): {
+    width?: number;
+    height?: number;
+};
 export interface LaunchOptions {
     browser: BrowserType;
     headless?: boolean;
@@ -89,9 +102,15 @@ export declare class BrowserEngine {
         url: string;
         content: string;
     }>;
-    captureScreenshot(outputPath?: string): Promise<{
+    /**
+     * Capture a PNG. By default the viewport; `fullPage` captures the whole document, and
+     * `selector` (CSS or a btool element ID) just that element's box, scrolled into view.
+     */
+    captureScreenshot(outputPath?: string, options?: ScreenshotOptions): Promise<{
         path: string;
         base64: string;
+        width?: number;
+        height?: number;
     }>;
     getCookies(): Promise<any[]>;
     saveCookies(filePath: string): Promise<string>;
