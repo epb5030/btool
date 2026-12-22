@@ -4,8 +4,9 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
-import { DaemonClient, probeDaemon } from '../../dist/daemon/client.js';
-import { DaemonServer } from '../../dist/daemon/server.js';
+import { DaemonClient, probeDaemon, rotateLogIfLarge } from '../../dist/daemon/client.js';
+import { DaemonServer, redactError } from '../../dist/daemon/server.js';
+import { flagMissingValue } from '../../dist/cli/index.js';
 import { logPath, socketPath } from '../../dist/daemon/paths.js';
 
 // Each test gets its own socket and log, so a real daemon (and the user's ~/.btool.sock) is never touched.
@@ -177,5 +178,63 @@ describe('DaemonClient.ensureRunning', () => {
     await makeStaleSocket(socket);
     await assert.rejects(DaemonClient.send({ action: 'status' }), /stale socket, now removed/);
     assert.strictEqual(fs.existsSync(socket), false);
+  });
+});
+
+describe('daemon log hygiene', () => {
+  test('rotation copies then truncates, so a running daemon keeps writing to the live file', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'btool-rot-'));
+    try {
+      const file = path.join(dir, 'daemon.log');
+      const fd = fs.openSync(file, 'a', 0o600); // as the daemon's stderr is
+      fs.writeSync(fd, 'x'.repeat(100));
+      assert.strictEqual(rotateLogIfLarge(file, 50), true);
+      fs.writeSync(fd, 'after\n');
+      fs.closeSync(fd);
+      assert.strictEqual(fs.readFileSync(file, 'utf8'), 'after\n');
+      assert.strictEqual(fs.readFileSync(`${file}.1`, 'utf8'), 'x'.repeat(100));
+      assert.strictEqual(fs.statSync(`${file}.1`).mode & 0o777, 0o600);
+      assert.strictEqual(rotateLogIfLarge(file, 50), false);
+      assert.strictEqual(rotateLogIfLarge(path.join(dir, 'missing.log'), 50), false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('logged errors keep their shape but not quoted values', () => {
+    assert.strictEqual(redactError('Field #pw did not accept "hunter2" (value is "")'), 'Field #pw did not accept "…" (value is "…")');
+    assert.strictEqual(redactError("Page script error: Error: no 'secret' here\n    at x"), "Page script error: Error: no '…' here");
+    assert.strictEqual(redactError('a'.repeat(300)).length, 200);
+    assert.strictEqual(redactError(undefined), '');
+  });
+
+  test('a failed request is logged without the value it carried', async () => {
+    const lines: string[] = [];
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'btool-redact-'));
+    const socket = path.join(dir, 's.sock');
+    const server = new DaemonServer({ socket, log: (m) => lines.push(m) });
+    await server.start();
+    try {
+      process.env.BTOOL_SOCKET = socket;
+      // No browser: fails with an error; the payload must not show up either way.
+      await DaemonClient.send({ action: 'fill', payload: { selector: '#pw', value: 'hunter2-secret' } });
+      assert.ok(lines.some((l) => l.startsWith('fill failed')), lines.join('\n'));
+      assert.ok(!lines.join('\n').includes('hunter2-secret'));
+    } finally {
+      delete process.env.BTOOL_SOCKET;
+      await server.cleanup();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('CLI flag values', () => {
+  test('a value flag at the end of the line is reported', () => {
+    assert.strictEqual(flagMissingValue(['click', '#a', '--wait-for']), '--wait-for');
+    assert.strictEqual(flagMissingValue(['type', '#a', 'hi', '--delay']), '--delay');
+    assert.strictEqual(flagMissingValue(['click', '#a', '--wait-for', '500']), undefined);
+    assert.strictEqual(flagMissingValue(['wait', '--network-idle']), undefined); // its value is optional
+    // exec and eval take everything after them literally.
+    assert.strictEqual(flagMissingValue(['exec', 'grep', '-o']), undefined);
   });
 });

@@ -36,12 +36,19 @@ export declare class Capture {
     private cdpStart;
     constructor(now?: () => number);
     reset(): void;
-    getLogs(clear?: boolean): LogEntry[];
-    /** Clearing drops finished requests; requests still in flight stay so their completion lands. */
-    getNetwork(clear?: boolean): NetworkEvent[];
+    static isError(l: LogEntry): boolean;
+    static isFailed(e: NetworkEvent): boolean;
+    /** With `errorsOnly`, only errors; `clear` removes only the entries returned. */
+    getLogs(clear?: boolean, errorsOnly?: boolean): LogEntry[];
     /**
-     * Stop waiting for the requests in flight (their tab is no longer listened to). They stay
-     * listed as pending but no longer count against network idle.
+     * With `failedOnly`, only failed requests and 4xx/5xx. `clear` removes only the entries
+     * returned, and never requests still in flight (so their completion lands).
+     */
+    getNetwork(clear?: boolean, failedOnly?: boolean): NetworkEvent[];
+    private isOpen;
+    /**
+     * Stop waiting for the requests in flight (their tab is no longer listened to). They are
+     * marked failed, as their outcome will never be known, and no longer count against network idle.
      */
     abandonInFlight(): void;
     /**

@@ -5,6 +5,18 @@ import { ShellRunner } from '../engine/shell.js';
 import { socketPath } from './paths.js';
 import { probeDaemon } from './client.js';
 export { socketPath };
+/**
+ * An error message as the daemon log records it: its first line, with quoted text (which can be
+ * a value typed into a field, page text or a script) replaced by "…", and capped in length.
+ */
+export function redactError(error) {
+    const line = String(error ?? '').split('\n')[0];
+    const redacted = line
+        .replace(/"(?:[^"\\]|\\.)*"/g, '"…"')
+        .replace(/'(?:[^'\\]|\\.)*'/g, "'…'")
+        .replace(/`(?:[^`\\]|\\.)*`/g, '`…`');
+    return redacted.length > 200 ? `${redacted.slice(0, 199)}…` : redacted;
+}
 export class DaemonServer {
     engine = new BrowserEngine();
     server = null;
@@ -68,7 +80,7 @@ export class DaemonServer {
                         const started = Date.now();
                         const res = await this.handle(req);
                         if (req.action !== 'status')
-                            this.log(`${req.action} ${res.success ? 'ok' : `failed: ${res.error}`} (${Date.now() - started}ms)`);
+                            this.log(`${req.action} ${res.success ? 'ok' : `failed: ${redactError(res.error)}`} (${Date.now() - started}ms)`);
                         socket.write(JSON.stringify(res) + '\n', () => {
                             if (req.action === 'stop')
                                 void this.shutdown();
@@ -210,11 +222,11 @@ export class DaemonServer {
                     return { success: true, data: { loaded: count } };
                 }
                 case 'logs': {
-                    const logs = this.engine.getLogs(Boolean(req.payload?.clear));
+                    const logs = this.engine.getLogs(Boolean(req.payload?.clear), Boolean(req.payload?.errorsOnly));
                     return { success: true, data: logs };
                 }
                 case 'network': {
-                    const events = this.engine.getNetwork(Boolean(req.payload?.clear));
+                    const events = this.engine.getNetwork(Boolean(req.payload?.clear), Boolean(req.payload?.failedOnly));
                     return { success: true, data: events };
                 }
                 case 'exec': {

@@ -53,14 +53,27 @@ export function probeDaemon(socket = socketPath(), timeoutMs = 2000): Promise<Da
   });
 }
 
+/**
+ * Rotate the daemon log to `<file>.1` once it passes MAX_LOG_BYTES. Copy, then truncate in place:
+ * a running daemon's stderr is an O_APPEND descriptor on this file, so its next write lands at the
+ * start of the emptied file instead of in a renamed one.
+ */
+export function rotateLogIfLarge(file: string, maxBytes = MAX_LOG_BYTES): boolean {
+  try {
+    if (fs.statSync(file).size <= maxBytes) return false;
+    fs.copyFileSync(file, `${file}.1`);
+    fs.chmodSync(`${file}.1`, 0o600);
+    fs.truncateSync(file, 0);
+    return true;
+  } catch {
+    return false; // no log yet, or it went away
+  }
+}
+
 /** Open the daemon log for appending (0600, in a 0700 directory), rotating it when large. */
 function openLog(file: string): number {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  try {
-    if (fs.statSync(file).size > MAX_LOG_BYTES) fs.renameSync(file, `${file}.1`);
-  } catch {
-    // no log yet
-  }
+  rotateLogIfLarge(file);
   const fd = fs.openSync(file, 'a', 0o600);
   fs.fchmodSync(fd, 0o600);
   return fd;
@@ -210,7 +223,7 @@ export class DaemonClient {
         if (err.code === "ECONNREFUSED") {
           // The daemon died and left its socket behind.
           try { fs.unlinkSync(socket); } catch {}
-          reject(new Error(`The btool daemon is not running (it left a stale socket, now removed; see ${logPath()}). Start it with: btool start`));
+          reject(Object.assign(new Error(`The btool daemon is not running (it left a stale socket, now removed; see ${logPath()}). Start it with: btool start`), { code: 'BTOOL_STALE_SOCKET' }));
         } else if (err.code === "ECONNRESET") {
           reject(new Error(`The daemon dropped the connection while handling '${request.action}'. See ${logPath()}`));
         } else {

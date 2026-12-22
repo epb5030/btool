@@ -117,3 +117,36 @@ describe('capture buffers', () => {
     assert.strictEqual(formatNetworkEvent({ method: 'GET', url: 'u', state: 'pending' }), '[PENDING] GET u');
   });
 });
+
+describe('capture filters and clearing', () => {
+  test('errorsOnly with clear removes only the errors returned', () => {
+    const c = new Capture();
+    c.onCDP('Runtime.consoleAPICalled', { type: 'log', args: [{ value: 'hello' }], timestamp: 1 });
+    c.onCDP('Runtime.exceptionThrown', { timestamp: 2, exceptionDetails: { text: 'Uncaught', exception: { description: 'TypeError: x' } } });
+    const errors = c.getLogs(true, true);
+    assert.deepStrictEqual(errors.map((l) => l.type), ['exception']);
+    assert.deepStrictEqual(c.getLogs().map((l) => l.text), ['hello']);
+  });
+
+  test('failedOnly with clear removes only the failures returned', () => {
+    const c = new Capture();
+    for (const [id, status] of [['a', 200], ['b', 404]] as const) {
+      c.onCDP('Network.requestWillBeSent', { requestId: id, request: { method: 'GET', url: id } });
+      c.onCDP('Network.responseReceived', { requestId: id, response: { status } });
+      c.onCDP('Network.loadingFinished', { requestId: id });
+    }
+    assert.deepStrictEqual(c.getNetwork(true, true).map((e) => e.url), ['b']);
+    assert.deepStrictEqual(c.getNetwork().map((e) => e.url), ['a']);
+  });
+
+  test('requests abandoned on a tab switch are marked failed and can be cleared', () => {
+    const c = new Capture();
+    c.onCDP('Network.requestWillBeSent', { requestId: 'r', request: { method: 'GET', url: 'slow' } });
+    c.abandonInFlight();
+    assert.strictEqual(c.inFlight(), 0);
+    const [ev] = c.getNetwork(true);
+    assert.strictEqual(ev.state, 'failed');
+    assert.match(ev.error!, /abandoned/);
+    assert.strictEqual(c.getNetwork().length, 0);
+  });
+});

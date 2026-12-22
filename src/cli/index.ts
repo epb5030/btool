@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
+import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS, rotateLogIfLarge } from '../daemon/client.js';
 import { DaemonServer } from '../daemon/server.js';
 import { logPath, socketPath } from '../daemon/paths.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
@@ -8,10 +8,29 @@ import { installShutdownHandlers } from '../engine/lifecycle.js';
 /** A timestamped line on stderr, which the spawned daemon sends to its log file. */
 function daemonLog(msg: string): void {
   process.stderr.write(`${new Date().toISOString()} ${msg}\n`);
+  // The daemon's stderr is the log file: keep it from growing without limit while it runs.
+  rotateLogIfLarge(logPath());
+}
+
+/** Flags that take a value. */
+const VALUE_FLAGS = new Set(['--browser', '--profile', '--port', '-o', '--output', '--selector', '-s', '--wait-for', '-w',
+  '--delay', '--on', '--timeout', '-t', '--text', '--url', '--gone', '--cwd']);
+
+/** The first value flag that is the last argument (so has no value), if any. */
+export function flagMissingValue(args: string[]): string | undefined {
+  // exec and eval take the rest of the line as their argument, flags included.
+  if (args[0] === 'exec' || args[0] === 'eval') return undefined;
+  const last = args[args.length - 1];
+  return args.length > 1 && VALUE_FLAGS.has(last) ? last : undefined;
 }
 
 export async function handleCLI(args: string[]): Promise<void> {
   const command = args[0];
+  const missing = flagMissingValue(args);
+  if (missing) {
+    console.error(`✗ ${missing} needs a value`);
+    process.exit(1);
+  }
 
   if (!command || command === '--help' || command === '-h') {
     printHelp();
@@ -203,10 +222,9 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'logs': {
       const clear = args.includes('--clear');
       const errorsOnly = args.includes('--errors');
-      const res = await DaemonClient.send({ action: 'logs', payload: { clear } });
+      const res = await DaemonClient.send({ action: 'logs', payload: { clear, errorsOnly } });
       if (res.success) {
         let logs = res.data as Array<{ level: string; text: string; timestamp: number; type?: string; url?: string }>;
-        if (errorsOnly) logs = logs.filter((l) => l.level === 'error' || l.type === 'exception');
         if (logs.length === 0) {
           console.log(errorsOnly ? 'No errors recorded.' : 'No console logs recorded.');
         } else {
@@ -226,10 +244,9 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'network': {
       const clear = args.includes('--clear');
       const failedOnly = args.includes('--failed');
-      const res = await DaemonClient.send({ action: 'network', payload: { clear } });
+      const res = await DaemonClient.send({ action: 'network', payload: { clear, failedOnly } });
       if (res.success) {
         let events = res.data as Array<{ method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }>;
-        if (failedOnly) events = events.filter((e) => e.state === 'failed' || (e.status ?? 0) >= 400);
         if (events.length === 0) {
           console.log(failedOnly ? 'No failed requests recorded.' : 'No network events recorded.');
         } else {

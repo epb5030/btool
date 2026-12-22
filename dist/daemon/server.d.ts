@@ -15,6 +15,11 @@ export interface DaemonServerOptions {
     /** One line per event. The spawned daemon's stderr goes to its log file. */
     log?: (msg: string) => void;
 }
+/**
+ * An error message as the daemon log records it: its first line, with quoted text (which can be
+ * a value typed into a field, page text or a script) replaced by "…", and capped in length.
+ */
+export declare function redactError(error: unknown): string;
 export declare class DaemonServer {
     private engine;
     private server;

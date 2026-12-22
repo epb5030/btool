@@ -43,24 +43,49 @@ export class Capture {
         this.openContext.clear();
         this.cdpStart.clear();
     }
-    getLogs(clear = false) {
-        const copy = [...this.logs];
-        if (clear)
-            this.logs = [];
-        return copy;
+    static isError(l) {
+        return l.level === 'error' || l.type === 'exception';
     }
-    /** Clearing drops finished requests; requests still in flight stay so their completion lands. */
-    getNetwork(clear = false) {
-        const copy = this.network.map((e) => ({ ...e }));
+    static isFailed(e) {
+        return e.state === 'failed' || (e.status ?? 0) >= 400;
+    }
+    /** With `errorsOnly`, only errors; `clear` removes only the entries returned. */
+    getLogs(clear = false, errorsOnly = false) {
+        const picked = errorsOnly ? this.logs.filter(Capture.isError) : [...this.logs];
         if (clear)
-            this.network = this.network.filter((e) => e.state === 'pending');
-        return copy;
+            this.logs = errorsOnly ? this.logs.filter((l) => !Capture.isError(l)) : [];
+        return picked;
     }
     /**
-     * Stop waiting for the requests in flight (their tab is no longer listened to). They stay
-     * listed as pending but no longer count against network idle.
+     * With `failedOnly`, only failed requests and 4xx/5xx. `clear` removes only the entries
+     * returned, and never requests still in flight (so their completion lands).
+     */
+    getNetwork(clear = false, failedOnly = false) {
+        const picked = failedOnly ? this.network.filter(Capture.isFailed) : this.network;
+        const copy = picked.map((e) => ({ ...e }));
+        if (clear) {
+            const returned = new Set(picked);
+            this.network = this.network.filter((e) => !returned.has(e) || e.state === 'pending' && this.isOpen(e));
+        }
+        return copy;
+    }
+    isOpen(ev) {
+        for (const v of this.open.values())
+            if (v === ev)
+                return true;
+        return false;
+    }
+    /**
+     * Stop waiting for the requests in flight (their tab is no longer listened to). They are
+     * marked failed, as their outcome will never be known, and no longer count against network idle.
      */
     abandonInFlight() {
+        const now = this.now();
+        for (const ev of this.open.values()) {
+            ev.state = 'failed';
+            ev.error = 'abandoned (switched tabs before it finished)';
+            ev.durationMs = Math.max(0, Math.round(now - ev.timestamp));
+        }
         this.open.clear();
         this.openContext.clear();
         this.cdpStart.clear();

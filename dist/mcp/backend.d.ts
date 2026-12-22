@@ -22,6 +22,7 @@ export declare class DaemonBackend implements Backend {
     constructor(log?: (msg: string) => void);
     private ensure;
     send(request: DaemonRequest, timeoutMs?: number): Promise<DaemonResponse>;
+    private sendOnce;
     isUp(): Promise<boolean>;
     /** The pid of the daemon on the socket now, or null. */
     private daemonPid;

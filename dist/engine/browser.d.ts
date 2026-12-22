@@ -272,8 +272,8 @@ export declare class BrowserEngine {
     getCookies(): Promise<any[]>;
     saveCookies(filePath: string): Promise<string>;
     loadCookies(filePath: string): Promise<number>;
-    getLogs(clear?: boolean): LogEntry[];
-    getNetwork(clear?: boolean): NetworkEvent[];
+    getLogs(clear?: boolean, errorsOnly?: boolean): LogEntry[];
+    getNetwork(clear?: boolean, failedOnly?: boolean): NetworkEvent[];
     /**
      * SIGTERM the browser's process group and wait for it to exit (SIGKILL after a grace
      * period), so the temp profile isn't deleted while the browser is still writing to it.

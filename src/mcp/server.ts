@@ -263,10 +263,10 @@ export function createMcpServer(backend: Backend): McpServer {
       clear: z.boolean().default(false).describe('Whether to clear logs after fetching'),
       errorsOnly: z.boolean().optional().default(false).describe('Only errors and uncaught exceptions')
     },
-    request: ({ clear }) => ({ action: 'logs', payload: { clear } }),
-    result: (data, { errorsOnly }) => {
-      const all: any[] = Array.isArray(data) ? data : [];
-      const logs = errorsOnly ? all.filter((l) => l.level === 'error' || l.type === 'exception') : all;
+    // Filtered in the daemon, so clear removes only what is returned.
+    request: ({ clear, errorsOnly }) => ({ action: 'logs', payload: { clear, errorsOnly } }),
+    result: (data) => {
+      const logs: any[] = Array.isArray(data) ? data : [];
       return { logs, count: logs.length };
     }
   });
@@ -278,10 +278,9 @@ export function createMcpServer(backend: Backend): McpServer {
       clear: z.boolean().default(false).describe('Whether to clear finished requests after fetching'),
       failedOnly: z.boolean().optional().default(false).describe('Only failed requests and HTTP 4xx/5xx responses')
     },
-    request: ({ clear }) => ({ action: 'network', payload: { clear } }),
-    result: (data, { failedOnly }) => {
-      const all: any[] = Array.isArray(data) ? data : [];
-      const events = failedOnly ? all.filter((e) => e.state === 'failed' || (e.status ?? 0) >= 400) : all;
+    request: ({ clear, failedOnly }) => ({ action: 'network', payload: { clear, failedOnly } }),
+    result: (data) => {
+      const events: any[] = Array.isArray(data) ? data : [];
       return { events, count: events.length };
     }
   });

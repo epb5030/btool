@@ -11,6 +11,12 @@ export declare const MAX_LOG_BYTES: number;
 export type DaemonState = 'running' | 'unresponsive' | 'stale' | 'absent';
 /** Connect to the socket and ask for `status`, to tell a live daemon from a leftover socket file. */
 export declare function probeDaemon(socket?: string, timeoutMs?: number): Promise<DaemonState>;
+/**
+ * Rotate the daemon log to `<file>.1` once it passes MAX_LOG_BYTES. Copy, then truncate in place:
+ * a running daemon's stderr is an O_APPEND descriptor on this file, so its next write lands at the
+ * start of the emptied file instead of in a renamed one.
+ */
+export declare function rotateLogIfLarge(file: string, maxBytes?: number): boolean;
 export interface EnsureOptions {
     /** Progress messages (stale socket removed, old temp dirs swept). */
     log?: (msg: string) => void;

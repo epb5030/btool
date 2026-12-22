@@ -111,6 +111,18 @@ describe('MCP tools go through the backend', () => {
     ]);
   });
 
+  test('log and network filters go to the daemon, so clear drops only what is returned', async () => {
+    const { backend, requests } = fakeBackend({ logs: { success: true, data: [{ level: 'error', text: 'x' }] } });
+    const client = await connect(backend);
+    const res: any = await client.callTool({ name: 'browser_get_logs', arguments: { errorsOnly: true, clear: true } });
+    assert.strictEqual(body(res).count, 1);
+    await client.callTool({ name: 'browser_get_network', arguments: { failedOnly: true } });
+    assert.deepStrictEqual(requests.map((r) => [r.action, r.payload]), [
+      ['logs', { clear: true, errorsOnly: true }],
+      ['network', { clear: false, failedOnly: true }]
+    ]);
+  });
+
   test('browser_screenshot returns the image as image content, not base64 in JSON', async () => {
     const { backend, requests } = fakeBackend({ screenshot: { success: true, data: { path: '/t/s.png', width: 3, height: 2, base64: 'QUJD' } } });
     const client = await connect(backend);
@@ -212,6 +224,29 @@ describe('MCP shares the daemon with the CLI', () => {
     } finally {
       if ((await probeDaemon(socket)) === 'running') await DaemonClient.send({ action: 'stop' });
     }
+  });
+
+  test('after the daemon crashes, the next call spawns a new one and succeeds', async () => {
+    const socket = path.join(dir, 'crashed.sock');
+    process.env.BTOOL_SOCKET = socket;
+    const backend = new DaemonBackend(() => {});
+    const client = await connect(backend);
+    await client.callTool({ name: 'system_exec', arguments: { command: 'true' } });
+    const first = (await DaemonClient.send({ action: 'status' })).data.pid;
+    process.kill(first, 'SIGKILL');
+    for (let i = 0; i < 50 && (await probeDaemon(socket)) === 'running'; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.ok(fs.existsSync(socket), 'a SIGKILLed daemon leaves its socket behind');
+
+    const res: any = await client.callTool({ name: 'system_exec', arguments: { command: 'echo again' } });
+    assert.strictEqual(res.isError, undefined, JSON.stringify(res));
+    assert.strictEqual(body(res).stdout, 'again');
+    const second = (await DaemonClient.send({ action: 'status' })).data.pid;
+    assert.notStrictEqual(second, first);
+
+    // The replacement is ours too, so it is stopped on close.
+    await backend.close();
+    for (let i = 0; i < 50 && fs.existsSync(socket); i++) await new Promise((r) => setTimeout(r, 50));
+    assert.strictEqual(await probeDaemon(socket), 'absent');
   });
 
   test('a daemon that was already running is left alone', async () => {

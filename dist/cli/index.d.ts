@@ -1,3 +1,5 @@
+/** The first value flag that is the last argument (so has no value), if any. */
+export declare function flagMissingValue(args: string[]): string | undefined;
 export declare function handleCLI(args: string[]): Promise<void>;
 export declare function formatTabs(tabs: Array<{
     index: number;

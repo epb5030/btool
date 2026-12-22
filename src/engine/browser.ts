@@ -357,8 +357,16 @@ export class BrowserEngine {
       await this.bidi.send('session.new', { capabilities: {} });
 
       // Get initial browsing context (top-level contexts are the tabs)
-      const tree = await this.bidi.send('browsingContext.getTree', { maxDepth: 0 });
+      const tree = await this.bidi.send('browsingContext.getTree', {});
       this.tabOrder = (tree?.contexts || []).map((c: any) => c.context);
+      // Iframes that already exist (later ones arrive as contextCreated), for network idle.
+      const walk = (c: any) => {
+        for (const child of c?.children || []) {
+          this.frameParent.set(child.context, c.context);
+          walk(child);
+        }
+      };
+      (tree?.contexts || []).forEach(walk);
       if (this.tabOrder.length > 0) {
         this.currentContextId = this.tabOrder[0];
       }
@@ -1375,12 +1383,12 @@ export class BrowserEngine {
     return loaded;
   }
 
-  getLogs(clear = false): LogEntry[] {
-    return this.capture.getLogs(clear);
+  getLogs(clear = false, errorsOnly = false): LogEntry[] {
+    return this.capture.getLogs(clear, errorsOnly);
   }
 
-  getNetwork(clear = false): NetworkEvent[] {
-    return this.capture.getNetwork(clear);
+  getNetwork(clear = false, failedOnly = false): NetworkEvent[] {
+    return this.capture.getNetwork(clear, failedOnly);
   }
 
   /**

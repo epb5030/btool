@@ -53,6 +53,19 @@ export class DaemonBackend implements Backend {
     if (this.ready && !DaemonClient.isRunning()) this.ready = null;
     await this.ensure();
     try {
+      return await this.sendOnce(request, timeoutMs);
+    } catch (err: any) {
+      // A crashed daemon left its socket behind: the request never reached a daemon, so it is
+      // safe to spawn a fresh one and send it once more rather than fail this call.
+      if (err?.code !== 'BTOOL_STALE_SOCKET' || request.action === 'stop') throw err;
+      this.ready = null;
+      await this.ensure();
+      return await this.sendOnce(request, timeoutMs);
+    }
+  }
+
+  private async sendOnce(request: DaemonRequest, timeoutMs?: number): Promise<DaemonResponse> {
+    try {
       const res = await DaemonClient.send(request, timeoutMs);
       // `stop` ends the daemon; the next call spawns a fresh one.
       if (request.action === 'stop' && res.success) this.ready = null;
