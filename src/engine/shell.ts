@@ -21,6 +21,12 @@ export interface ExecOptions {
 }
 
 const DEFAULT_MAX_BUFFER = 10 * 1024 * 1024;
+/**
+ * After the shell exits, how long to keep reading output still in the pipes. A background
+ * process the command started (`server &`) inherits the pipes and holds them open, so waiting
+ * for them to close would wait for that process too.
+ */
+export const OUTPUT_GRACE_MS = 200;
 const TIMEOUT_EXIT_CODE = 124; // same as coreutils `timeout`
 
 export class ShellRunner {
@@ -86,9 +92,18 @@ export class ShellRunner {
         reject(e);
       });
 
-      child.once('close', (code, signal) => {
+      let finished = false;
+      const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+        if (finished) return;
+        finished = true;
         clearTimeout(timer);
         clearTimeout(killTimer);
+        clearTimeout(graceTimer);
+        // Stop reading: anything a background process writes from now on is not this command's.
+        child.stdout.removeAllListeners('data');
+        child.stderr.removeAllListeners('data');
+        child.stdout.destroy();
+        child.stderr.destroy();
         let stderr = Buffer.concat(err).toString().trim();
         let exitCode: number;
         if (timedOut) {
@@ -104,7 +119,15 @@ export class ShellRunner {
         if (signal && !timedOut) result.signal = signal;
         if (truncated) result.truncated = true;
         resolve(result);
+      };
+
+      // Normally the pipes close right after the shell exits ('close'). If a background process
+      // keeps them open, finish OUTPUT_GRACE_MS after the exit instead of waiting for it.
+      let graceTimer: ReturnType<typeof setTimeout> | undefined;
+      child.once('exit', (code, signal) => {
+        graceTimer = setTimeout(() => finish(code, signal), OUTPUT_GRACE_MS);
       });
+      child.once('close', (code, signal) => finish(code, signal));
     });
   }
 }

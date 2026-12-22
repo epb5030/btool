@@ -202,7 +202,7 @@ export function createMcpServer(backend) {
     });
     register({
         name: 'system_exec',
-        description: 'Execute a CLI / shell command',
+        description: 'Execute a CLI / shell command. Returns when the shell exits; a background process it starts (cmd &) keeps running, and only output written before the exit is returned.',
         shape: {
             command: z.string().describe('Shell command to execute'),
             cwd: z.string().optional().describe('Working directory for the command (defaults to the MCP server\'s working directory)'),
