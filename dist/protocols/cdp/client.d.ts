@@ -28,6 +28,8 @@ export declare class CDPClient {
     private eventHandlers;
     /** Called when the connection closes on its own (not through close()). */
     onClose?: () => void;
+    /** Handlers that get an event from every session, with its sessionId (see onAnySession). */
+    private anySessionHandlers;
     sessionId: string | null;
     constructor(wsUrl: string, defaultTimeoutMs?: number);
     static discoverWebSocketUrl(port: number): Promise<string>;
@@ -46,8 +48,14 @@ export declare class CDPClient {
     send(method: string, params?: Record<string, any>, options?: {
         timeoutMs?: number;
         browserLevel?: boolean;
+        sessionId?: string;
     }): Promise<any>;
     on(event: string, callback: (params: any) => void): void;
+    /**
+     * Like on(), but for events from every attached session, not only the current one, with the
+     * session they came from (e.g. a dialog in a background tab, which must still be answered).
+     */
+    onAnySession(event: string, callback: (params: any, sessionId?: string) => void): void;
     off(event: string, callback: (params: any) => void): void;
     /** Resolve with the params of the next matching event, or reject after timeoutMs. */
     waitForEvent(event: string, predicate?: (params: any) => boolean, timeoutMs?: number): {

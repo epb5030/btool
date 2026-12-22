@@ -103,6 +103,13 @@ export class Capture {
                 n++;
         return n;
     }
+    /** An alert/confirm/prompt/beforeunload the page opened, and what was done with it. */
+    onDialog(kind, message, outcome, url) {
+        const entry = { level: 'info', text: `${kind} ${JSON.stringify(message ?? '')} (${outcome})`, timestamp: Date.now(), type: 'dialog' };
+        if (url)
+            entry.url = url;
+        this.addLog(entry);
+    }
     addLog(entry) {
         this.logs.push(entry);
         if (this.logs.length > MAX_ENTRIES)

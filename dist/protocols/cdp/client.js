@@ -16,6 +16,8 @@ export class CDPClient {
     eventHandlers = new Map();
     /** Called when the connection closes on its own (not through close()). */
     onClose;
+    /** Handlers that get an event from every session, with its sessionId (see onAnySession). */
+    anySessionHandlers = new Map();
     sessionId = null;
     constructor(wsUrl, defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
         this.wsUrl = wsUrl;
@@ -79,6 +81,14 @@ export class CDPClient {
                         }
                     }
                     else if (data.method) {
+                        for (const fn of this.anySessionHandlers.get(data.method) ?? []) {
+                            try {
+                                fn(data.params, data.sessionId);
+                            }
+                            catch (e) {
+                                console.error(`CDP event handler for ${data.method} failed:`, e);
+                            }
+                        }
                         // Only deliver events for the attached page (or browser-level events).
                         if (data.sessionId && this.sessionId && data.sessionId !== this.sessionId)
                             return;
@@ -149,8 +159,9 @@ export class CDPClient {
         }
         const id = this.messageId++;
         const payload = { id, method, params };
-        if (this.sessionId && !options.browserLevel)
-            payload.sessionId = this.sessionId;
+        const sessionId = options.sessionId ?? this.sessionId;
+        if (sessionId && !options.browserLevel)
+            payload.sessionId = sessionId;
         const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
         return new Promise((resolve, reject) => {
             const timer = timeoutMs > 0
@@ -167,6 +178,15 @@ export class CDPClient {
         const handlers = this.eventHandlers.get(event) || [];
         handlers.push(callback);
         this.eventHandlers.set(event, handlers);
+    }
+    /**
+     * Like on(), but for events from every attached session, not only the current one, with the
+     * session they came from (e.g. a dialog in a background tab, which must still be answered).
+     */
+    onAnySession(event, callback) {
+        const handlers = this.anySessionHandlers.get(event) || [];
+        handlers.push(callback);
+        this.anySessionHandlers.set(event, handlers);
     }
     off(event, callback) {
         const handlers = this.eventHandlers.get(event);

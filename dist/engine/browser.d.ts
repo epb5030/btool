@@ -96,6 +96,15 @@ export declare class BrowserEngine {
     onBrowserLost?: (reason: string) => void;
     /** Why the last session ended on its own, until the next start. */
     get lostReason(): string | null;
+    /**
+     * Whether a page's dialog is accepted (else dismissed). One left open blocks the page's
+     * scripts, so every later command hung until it timed out (#34). An alert has only OK, and
+     * accepting beforeunload lets navigate and tab close go ahead; confirm and prompt are
+     * dismissed, the safe answer, as if the user pressed Cancel.
+     */
+    static acceptsDialog(kind: string): boolean;
+    private onBiDiPrompt;
+    private onCdpDialog;
     private notConnected;
     /**
      * After startup, nothing else notices the browser exiting or its debugging connection

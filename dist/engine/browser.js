@@ -140,6 +140,31 @@ export class BrowserEngine {
     get lostReason() {
         return this.lost;
     }
+    /**
+     * Whether a page's dialog is accepted (else dismissed). One left open blocks the page's
+     * scripts, so every later command hung until it timed out (#34). An alert has only OK, and
+     * accepting beforeunload lets navigate and tab close go ahead; confirm and prompt are
+     * dismissed, the safe answer, as if the user pressed Cancel.
+     */
+    static acceptsDialog(kind) {
+        return kind === 'alert' || kind === 'beforeunload';
+    }
+    onBiDiPrompt(p) {
+        // The session's prompt handler may already have answered it (handler accept/dismiss).
+        if (p?.handler === 'accept' || p?.handler === 'dismiss') {
+            this.capture.onDialog(p.type, p.message, `${p.handler}ed by the browser`);
+            return;
+        }
+        const accept = BrowserEngine.acceptsDialog(p?.type);
+        this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed');
+        this.bidi?.send('browsingContext.handleUserPrompt', { context: p?.context, accept }).catch(() => { });
+    }
+    onCdpDialog(p, sessionId) {
+        const accept = BrowserEngine.acceptsDialog(p?.type);
+        this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed', p?.url);
+        // Answer in the tab that opened it, which may not be the current one.
+        this.cdp?.send('Page.handleJavaScriptDialog', { accept }, { sessionId }).catch(() => { });
+    }
     notConnected() {
         return new Error(this.lost
             ? `No active browser connection: ${this.lost}. Start it again with btool start (MCP: browser_start).`
@@ -321,8 +346,8 @@ export class BrowserEngine {
             if (this.tabOrder.length > 0) {
                 this.currentContextId = this.tabOrder[0];
             }
-            // Track tabs and popups as they open and close.
-            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed']) {
+            // Track tabs and popups as they open and close; answer dialogs.
+            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed', 'browsingContext.userPromptOpened']) {
                 try {
                     await this.bidi.send('session.subscribe', { events: [event] });
                 }
@@ -338,6 +363,7 @@ export class BrowserEngine {
                 }
                 this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
             });
+            this.bidi.on('browsingContext.userPromptOpened', (p) => this.onBiDiPrompt(p));
             this.bidi.on('browsingContext.contextDestroyed', (p) => {
                 if (p?.parent) {
                     this.frameParent.delete(p.context);
@@ -367,6 +393,8 @@ export class BrowserEngine {
             for (const event of Capture.CDP_EVENTS) {
                 this.cdp.on(event, (params) => this.capture.onCDP(event, params));
             }
+            // Answer dialogs in every tab, current or not: one left open freezes its page.
+            this.cdp.onAnySession('Page.javascriptDialogOpening', (p, sessionId) => this.onCdpDialog(p, sessionId));
             // Track tabs and popups (browser-level events, so they arrive whichever tab is current).
             const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
             this.tabOrder = targetInfos.filter((t) => t.type === 'page').map((t) => t.targetId);
