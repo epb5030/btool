@@ -7,6 +7,7 @@ import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
 import { Capture } from './capture.js';
+import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
 function deserializeBiDiValue(remoteValue) {
     if (!remoteValue || typeof remoteValue !== 'object')
         return remoteValue;
@@ -431,21 +432,248 @@ export class BrowserEngine {
             throw new Error('No active browser connection');
         }
     }
-    async click(target, waitForMs = 0) {
-        const selector = toSelector(target);
-        const script = `
-      (() => {
+    /**
+     * Click like a user: scroll the element into view, check that it is what's under the
+     * pointer at its center, then send real mouse events (pointerdown/mousedown/mouseup/click).
+     * `method: 'js'` uses el.click() instead (the old behaviour; no pointer events).
+     */
+    async click(target, waitForMs = 0, options = {}) {
+        if (options.method === 'js') {
+            const selector = toSelector(target);
+            await this.evaluate(`(() => {
         const el = document.querySelector(${JSON.stringify(selector)});
         if (!el) throw new Error("Element not found: " + ${JSON.stringify(selector)});
-        el.scrollIntoView({ block: 'center', inline: 'center' });
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         el.click();
         return true;
-      })()
-    `;
-        await this.evaluate(script);
+      })()`);
+        }
+        else {
+            const { x, y } = await this.elementPoint(target, options.force);
+            const button = options.button ?? 'left';
+            const count = options.clickCount ?? 1;
+            if (this.bidi)
+                await this.performBiDi(bidiClick(x, y, button, count));
+            else
+                await this.dispatchCdp(cdpClick(x, y, button, count));
+        }
         if (waitForMs > 0) {
             await new Promise((r) => setTimeout(r, waitForMs));
         }
+    }
+    async hover(target, options = {}) {
+        const { x, y } = await this.elementPoint(target, options.force);
+        if (this.bidi)
+            await this.performBiDi(bidiHover(x, y));
+        else
+            await this.dispatchCdp(cdpHover(x, y));
+    }
+    /**
+     * Type text with real key events (keydown/keypress/input/keyup per character), into `target`
+     * (focused first, caret at the end, or everything selected with `clear`) or, with no target,
+     * into whatever has focus. Returns the field's value afterwards when there is a target.
+     */
+    async type(target, text, options = {}) {
+        if (target)
+            await this.focusForTyping(target, Boolean(options.clear));
+        const delay = options.delayMs ?? 0;
+        if (this.bidi) {
+            const [source] = bidiType(text);
+            if (delay > 0) {
+                const actions = [];
+                source.actions.forEach((a, i) => {
+                    actions.push(a);
+                    if (a.type === 'keyUp' && i < source.actions.length - 1)
+                        actions.push({ type: 'pause', duration: delay });
+                });
+                source.actions = actions;
+            }
+            await this.performBiDi([source]);
+        }
+        else {
+            for (const ch of text) {
+                await this.dispatchCdp(cdpType(ch));
+                if (delay > 0)
+                    await new Promise((r) => setTimeout(r, delay));
+            }
+        }
+        if (!target)
+            return {};
+        const value = await this.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(toSelector(target))});
+      return el ? ('value' in el ? String(el.value) : el.textContent) : undefined;
+    })()`);
+        return { value };
+    }
+    /** Press a key or chord ("Enter", "Escape", "Control+a", "Shift+Tab"), optionally on `target`. */
+    async press(chord, target) {
+        // Parse first, so a bad key name fails before anything is focused.
+        const calls = this.bidi ? null : cdpChord(chord);
+        const sources = this.bidi ? bidiChord(chord) : null;
+        if (target)
+            await this.focusForTyping(target, false);
+        if (sources)
+            await this.performBiDi(sources);
+        else
+            await this.dispatchCdp(calls);
+    }
+    /** Choose options of a <select> by value or visible label; several for a multiple select. */
+    async select(target, values) {
+        if (values.length === 0)
+            throw new Error('Give at least one option value or label');
+        const selector = toSelector(target);
+        return await this.evaluate(`(() => {
+      const selector = ${JSON.stringify(selector)};
+      const values = ${JSON.stringify(values)};
+      const el = document.querySelector(selector);
+      if (!el) throw new Error("Element not found: " + selector);
+      if (!(el instanceof HTMLSelectElement)) throw new Error(selector + " is a <" + el.tagName.toLowerCase() + ">, not a <select>; use fill or type");
+      if (el.disabled) throw new Error("Element is disabled: " + selector);
+      if (values.length > 1 && !el.multiple) throw new Error(selector + " allows only one option");
+      const opts = Array.from(el.options);
+      const picked = values.map((v) => {
+        const o = opts.find((o) => o.value === v) || opts.find((o) => o.label.trim() === v.trim());
+        if (!o) throw new Error("No option with value or label " + JSON.stringify(v) + " in " + selector +
+          ". Options: " + opts.map((o) => JSON.stringify(o.value)).join(', '));
+        if (o.disabled) throw new Error("Option " + JSON.stringify(v) + " is disabled");
+        return o;
+      });
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      el.focus();
+      for (const o of opts) o.selected = picked.includes(o);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { selected: Array.from(el.selectedOptions).map((o) => o.value) };
+    })()`);
+    }
+    /**
+     * Scroll: an element into view (`target`), the page to the top or bottom (`to`), or by a
+     * wheel delta (`deltaX`/`deltaY`, real wheel events over `target` or the viewport's center).
+     * Returns the window's scroll position afterwards.
+     */
+    async scroll(options) {
+        const position = '({ scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) })';
+        const wheel = options.deltaX !== undefined || options.deltaY !== undefined;
+        if (options.to) {
+            return await this.evaluate(`(() => { window.scrollTo({ top: ${options.to === 'top' ? 0 : 'document.documentElement.scrollHeight'}, behavior: 'instant' }); return ${position}; })()`);
+        }
+        if (!wheel) {
+            if (!options.target)
+                throw new Error('Scroll needs a target element, top/bottom, or a deltaX/deltaY');
+            await this.elementPoint(options.target, true);
+            return await this.evaluate(position);
+        }
+        const { x, y } = options.target
+            ? await this.elementPoint(options.target, true, false)
+            : await this.evaluate('({ x: window.innerWidth / 2, y: window.innerHeight / 2 })');
+        const before = JSON.stringify(await this.evaluate(position));
+        if (this.bidi)
+            await this.performBiDi(bidiWheel(x, y, options.deltaX ?? 0, options.deltaY ?? 0));
+        else
+            await this.dispatchCdp(cdpWheel(x, y, options.deltaX ?? 0, options.deltaY ?? 0));
+        // Wheel scrolling is asynchronous (and may be smooth): wait for the position to settle.
+        let last = before;
+        let changed = false;
+        let stable = 0;
+        for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 25));
+            const now = JSON.stringify(await this.evaluate(position));
+            if (now !== last) {
+                changed = true;
+                stable = 0;
+            }
+            else {
+                stable++;
+            }
+            last = now;
+            // Settled after moving, or nothing moved at all (already at the end, or not scrollable).
+            if ((changed && stable >= 3) || (!changed && stable >= 10))
+                break;
+        }
+        return JSON.parse(last);
+    }
+    /**
+     * Scroll `target` into view and return its center in viewport coordinates. Unless `force`,
+     * refuses an element that is hidden, has no size, or is covered by another element there
+     * (a click would hit the other element). A click on an element's <label> counts as on it.
+     */
+    async elementPoint(target, force = false, scroll = true) {
+        const selector = toSelector(target);
+        const res = await this.evaluate(`(() => {
+      const sel = ${JSON.stringify(selector)};
+      const el = document.querySelector(sel);
+      if (!el) throw new Error("Element not found: " + sel);
+      ${scroll ? "el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });" : ''}
+      const rects = el.getClientRects();
+      const box = rects.length ? rects[0] : el.getBoundingClientRect();
+      if (!box || box.width === 0 || box.height === 0) {
+        return { error: "Element " + sel + " has no size (hidden, or display: none)" };
+      }
+      const x = box.left + box.width / 2, y = box.top + box.height / 2;
+      if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
+        return { error: "Element " + sel + " is outside the viewport and could not be scrolled into view" };
+      }
+      let hit = document.elementFromPoint(x, y);
+      while (hit && hit.shadowRoot) {
+        const inner = hit.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      const label = hit && hit.closest ? hit.closest('label') : null;
+      const ok = hit && (hit === el || el.contains(hit) || (label && label.control === el));
+      const describe = (n) => n ? "<" + n.tagName.toLowerCase() + (n.id ? "#" + n.id : "") +
+        (typeof n.className === 'string' && n.className.trim() ? "." + n.className.trim().split(/\s+/).join(".") : "") + ">" : "nothing";
+      return { x, y, covered: ok ? null : describe(hit) };
+    })()`);
+        if (res?.error)
+            throw new Error(`${res.error}. (The js click method, el.click(), works without a visible box.)`);
+        if (res?.covered && !force) {
+            throw new Error(`Element ${selector} is covered by ${res.covered} at (${Math.round(res.x)}, ${Math.round(res.y)}), ` +
+                'so a click there would hit that instead. Close or wait out what covers it, or use force (click the point anyway) ' +
+                'or the js method (el.click()).');
+        }
+        return { x: res.x, y: res.y };
+    }
+    /** Focus a field for typing: caret at the end, or everything selected when `clear`. */
+    async focusForTyping(target, clear) {
+        const selector = toSelector(target);
+        await this.evaluate(`(() => {
+      const sel = ${JSON.stringify(selector)};
+      const el = document.querySelector(sel);
+      if (!el) throw new Error("Element not found: " + sel);
+      if (el.disabled) throw new Error("Element is disabled: " + sel);
+      if (el.readOnly) throw new Error("Element is read-only: " + sel);
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      el.focus();
+      const active = document.activeElement;
+      if (active !== el && !(el.contains && el.contains(active))) {
+        throw new Error("Could not focus " + sel + " (a <" + el.tagName.toLowerCase() + "> is not focusable or editable)");
+      }
+      if ('value' in el && typeof el.value === 'string') {
+        const end = el.value.length;
+        // Some input types (email, number) have no selection API.
+        try { el.setSelectionRange(${clear ? '0' : 'end'}, end); } catch { if (${clear}) el.select && el.select(); }
+      } else if (el.isContentEditable) {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        ${clear ? '' : 'range.collapse(false);'}
+        const s = window.getSelection();
+        s.removeAllRanges();
+        s.addRange(range);
+      }
+      return true;
+    })()`);
+    }
+    async dispatchCdp(calls) {
+        if (!this.cdp)
+            throw new Error('No active browser connection');
+        for (const c of calls)
+            await this.cdp.send(c.method, c.params);
+    }
+    async performBiDi(actions) {
+        if (!this.bidi || !this.currentContextId)
+            throw new Error('No active browser connection');
+        await this.bidi.send('input.performActions', { context: this.currentContextId, actions });
     }
     async waitForSelector(selector, timeoutMs = 30000) {
         await this.waitFor({ selector }, timeoutMs);

@@ -123,8 +123,36 @@ export class DaemonServer {
                 }
                 case 'click': {
                     const waitForMs = Number(req.payload.waitForMs) || 0;
-                    await this.engine.click(req.payload.selector, waitForMs);
-                    return { success: true, data: { clicked: req.payload.selector, waitForMs } };
+                    const { method, button, clickCount, force } = req.payload;
+                    await this.engine.click(req.payload.selector, waitForMs, { method, button, clickCount, force });
+                    return { success: true, data: { clicked: req.payload.selector, waitForMs, method: method ?? 'mouse' } };
+                }
+                case 'hover': {
+                    await this.engine.hover(req.payload.selector, { force: req.payload.force });
+                    return { success: true, data: { hovered: req.payload.selector } };
+                }
+                case 'type': {
+                    const { selector, text, clear, delayMs } = req.payload || {};
+                    if (typeof text !== 'string')
+                        return { success: false, error: 'type needs text' };
+                    const res = await this.engine.type(selector ?? null, text, { clear, delayMs });
+                    return { success: true, data: { typed: text.length, selector, ...res } };
+                }
+                case 'press': {
+                    const { key, selector } = req.payload || {};
+                    if (!key)
+                        return { success: false, error: 'press needs a key' };
+                    await this.engine.press(key, selector);
+                    return { success: true, data: { pressed: key } };
+                }
+                case 'select': {
+                    const { selector, values } = req.payload || {};
+                    const res = await this.engine.select(selector, Array.isArray(values) ? values : [values]);
+                    return { success: true, data: res };
+                }
+                case 'scroll': {
+                    const res = await this.engine.scroll(req.payload || {});
+                    return { success: true, data: res };
                 }
                 case 'fill': {
                     const result = await this.engine.fill(req.payload.selector, req.payload.value);

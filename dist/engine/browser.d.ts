@@ -1,8 +1,30 @@
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
+import { MouseButton } from './input.js';
 /** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
 export declare function describeBiDiException(details: any): string;
 export declare function describeCDPException(details: any): string;
 export type BrowserType = 'zen' | 'firefox' | 'brave';
+export interface ClickOptions {
+    /** mouse (default): real pointer events at the element's center. js: el.click(). */
+    method?: 'mouse' | 'js';
+    button?: MouseButton;
+    /** 2 for a double click. */
+    clickCount?: number;
+    /** Click the element's center even if something else covers it. */
+    force?: boolean;
+}
+export interface TypeOptions {
+    /** Select the field's existing content first, so the text replaces it. */
+    clear?: boolean;
+    /** Pause between keystrokes. */
+    delayMs?: number;
+}
+export interface ScrollOptions {
+    target?: string;
+    to?: 'top' | 'bottom';
+    deltaX?: number;
+    deltaY?: number;
+}
 export interface WaitCondition {
     selector?: string;
     gone?: string;
@@ -86,7 +108,48 @@ export declare class BrowserEngine {
     evaluate(expression: string, options?: {
         timeoutMs?: number;
     }): Promise<any>;
-    click(target: string, waitForMs?: number): Promise<void>;
+    /**
+     * Click like a user: scroll the element into view, check that it is what's under the
+     * pointer at its center, then send real mouse events (pointerdown/mousedown/mouseup/click).
+     * `method: 'js'` uses el.click() instead (the old behaviour; no pointer events).
+     */
+    click(target: string, waitForMs?: number, options?: ClickOptions): Promise<void>;
+    hover(target: string, options?: {
+        force?: boolean;
+    }): Promise<void>;
+    /**
+     * Type text with real key events (keydown/keypress/input/keyup per character), into `target`
+     * (focused first, caret at the end, or everything selected with `clear`) or, with no target,
+     * into whatever has focus. Returns the field's value afterwards when there is a target.
+     */
+    type(target: string | null, text: string, options?: TypeOptions): Promise<{
+        value?: string;
+    }>;
+    /** Press a key or chord ("Enter", "Escape", "Control+a", "Shift+Tab"), optionally on `target`. */
+    press(chord: string, target?: string): Promise<void>;
+    /** Choose options of a <select> by value or visible label; several for a multiple select. */
+    select(target: string, values: string[]): Promise<{
+        selected: string[];
+    }>;
+    /**
+     * Scroll: an element into view (`target`), the page to the top or bottom (`to`), or by a
+     * wheel delta (`deltaX`/`deltaY`, real wheel events over `target` or the viewport's center).
+     * Returns the window's scroll position afterwards.
+     */
+    scroll(options: ScrollOptions): Promise<{
+        scrollX: number;
+        scrollY: number;
+    }>;
+    /**
+     * Scroll `target` into view and return its center in viewport coordinates. Unless `force`,
+     * refuses an element that is hidden, has no size, or is covered by another element there
+     * (a click would hit the other element). A click on an element's <label> counts as on it.
+     */
+    private elementPoint;
+    /** Focus a field for typing: caret at the end, or everything selected when `clear`. */
+    private focusForTyping;
+    private dispatchCdp;
+    private performBiDi;
     waitForSelector(selector: string, timeoutMs?: number): Promise<void>;
     /**
      * Wait until a condition holds, polling from here rather than inside the page, so the wait

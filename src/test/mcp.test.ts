@@ -58,7 +58,7 @@ describe('MCP tools go through the backend', () => {
     await client.callTool({ name: 'browser_start', arguments: { browser: 'brave' } });
     assert.deepStrictEqual(requests[0].payload, { browser: 'brave', headless: true, profile: undefined, port: undefined, restart: false });
     await client.callTool({ name: 'browser_click', arguments: { target: '3', waitForMs: 5000 } });
-    assert.deepStrictEqual(requests[1].payload, { selector: '3', waitForMs: 5000 });
+    assert.deepStrictEqual(requests[1].payload, { selector: '3', waitForMs: 5000, button: undefined, clickCount: undefined, force: undefined, method: undefined });
     assert.strictEqual(requests[1].timeoutMs, 120000 + 5000, 'the round trip allows for the post-click wait');
     await client.callTool({ name: 'browser_cookies_save', arguments: { path: 'c.json' } });
     assert.deepStrictEqual(requests[2], { action: 'cookies-save', payload: { path: 'c.json' }, timeoutMs: 120000 });

@@ -113,17 +113,84 @@ export function createMcpServer(backend: Backend): McpServer {
 
   register({
     name: 'browser_click',
-    description: 'Click an element matching numeric ID (e.g. "1") or CSS selector',
+    description: 'Click an element (numeric ID from browser_elements, or CSS selector) with real mouse events at its center. Fails if another element covers it, unless force.',
     shape: {
       target: z.string().describe('Numeric element ID from browser_elements or CSS selector'),
-      waitForMs: z.number().optional().default(0).describe('Optional milliseconds to wait after click')
+      waitForMs: z.number().optional().default(0).describe('Optional milliseconds to wait after click'),
+      button: z.enum(['left', 'right', 'middle']).optional().describe('Mouse button (default left)'),
+      doubleClick: z.boolean().optional().describe('Double-click'),
+      force: z.boolean().optional().describe('Click the element\'s center even if something covers it'),
+      method: z.enum(['mouse', 'js']).optional().describe('mouse (default): real pointer events; js: element.click(), for elements a pointer can\'t reach')
     },
-    request: ({ target, waitForMs }) => ({
+    request: ({ target, waitForMs, button, doubleClick, force, method }) => ({
       action: 'click',
-      payload: { selector: target, waitForMs },
+      payload: { selector: target, waitForMs, button, clickCount: doubleClick ? 2 : undefined, force, method },
       timeoutMs: DEFAULT_DAEMON_TIMEOUT_MS + (waitForMs ?? 0)
     }),
     result: (_data, { target, waitForMs }) => ({ target, waitForMs, message: `Clicked ${target}` })
+  });
+
+  register({
+    name: 'browser_hover',
+    description: 'Move the mouse over an element (shows hover menus and tooltips)',
+    shape: {
+      target: z.string().describe('Numeric element ID from browser_elements or CSS selector'),
+      force: z.boolean().optional().describe('Hover the element\'s center even if something covers it')
+    },
+    request: ({ target, force }) => ({ action: 'hover', payload: { selector: target, force } }),
+    result: (_data, { target }) => ({ target, message: `Hovering over ${target}` })
+  });
+
+  register({
+    name: 'browser_type',
+    description: 'Type text with real keystrokes (keydown/keypress/input/keyup per character). With a target it is focused first (caret at the end, or its content replaced with clear); without one, types into the focused element. Use browser_press for Enter, Tab and shortcuts.',
+    shape: {
+      text: z.string().describe('Text to type; "\\n" presses Enter'),
+      target: z.string().optional().describe('Numeric element ID or CSS selector to type into'),
+      clear: z.boolean().optional().describe('Replace the field\'s current content'),
+      delayMs: z.number().int().min(0).optional().describe('Pause between keystrokes')
+    },
+    request: ({ text, target, clear, delayMs }) => ({
+      action: 'type',
+      payload: { selector: target, text, clear, delayMs },
+      timeoutMs: DEFAULT_DAEMON_TIMEOUT_MS + (delayMs ?? 0) * [...text].length
+    }),
+    result: (data, { target }) => ({ target, value: data?.value, message: `Typed ${data?.typed} characters` })
+  });
+
+  register({
+    name: 'browser_press',
+    description: 'Press a key or chord, e.g. "Enter", "Escape", "Tab", "ArrowDown", "Control+a", "Shift+Tab", "Meta+Enter"',
+    shape: {
+      key: z.string().describe('Key name or single character, with optional modifiers joined by +'),
+      target: z.string().optional().describe('Focus this element (numeric ID or CSS selector) first')
+    },
+    request: ({ key, target }) => ({ action: 'press', payload: { key, selector: target } }),
+    result: (_data, { key }) => ({ key, message: `Pressed ${key}` })
+  });
+
+  register({
+    name: 'browser_select',
+    description: 'Choose option(s) of a <select> by value or visible label',
+    shape: {
+      target: z.string().describe('Numeric element ID or CSS selector of the <select>'),
+      values: z.array(z.string()).min(1).describe('Option values or labels; more than one only for a multiple select')
+    },
+    request: ({ target, values }) => ({ action: 'select', payload: { selector: target, values } }),
+    result: (data, { target }) => ({ target, selected: data?.selected })
+  });
+
+  register({
+    name: 'browser_scroll',
+    description: 'Scroll an element into view (target), the page to the top or bottom (to), or by a wheel delta in pixels (deltaX/deltaY, over target if given)',
+    shape: {
+      target: z.string().optional().describe('Numeric element ID or CSS selector'),
+      to: z.enum(['top', 'bottom']).optional().describe('Jump to the top or bottom of the page'),
+      deltaX: z.number().optional().describe('Horizontal wheel delta in pixels'),
+      deltaY: z.number().optional().describe('Vertical wheel delta in pixels (positive scrolls down)')
+    },
+    request: ({ target, to, deltaX, deltaY }) => ({ action: 'scroll', payload: { target, to, deltaX, deltaY } }),
+    result: (data) => ({ scrollX: data?.scrollX, scrollY: data?.scrollY })
   });
 
   register({

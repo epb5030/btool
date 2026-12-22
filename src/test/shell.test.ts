@@ -72,16 +72,16 @@ describe('daemon request handling', () => {
   test('click passes waitForMs through to the engine', async () => {
     const calls: any[] = [];
     const handle = serverWithEngine({ click: async (...a: any[]) => { calls.push(a); } });
-    const res = await handle({ action: 'click', payload: { selector: '#b', waitForMs: 1500 } });
+    const res = await handle({ action: 'click', payload: { selector: '#b', waitForMs: 1500, clickCount: 2, method: 'js' } });
     assert.strictEqual(res.success, true);
-    assert.deepStrictEqual(calls, [['#b', 1500]]);
+    assert.deepStrictEqual(calls, [['#b', 1500, { method: 'js', button: undefined, clickCount: 2, force: undefined }]]);
   });
 
   test('click without waitForMs waits 0', async () => {
     const calls: any[] = [];
     const handle = serverWithEngine({ click: async (...a: any[]) => { calls.push(a); } });
     await handle({ action: 'click', payload: { selector: '#b' } });
-    assert.deepStrictEqual(calls, [['#b', 0]]);
+    assert.deepStrictEqual(calls.map((c) => c.slice(0, 2)), [['#b', 0]]);
   });
 
   test('exec runs in the cwd from the request, not the daemon\'s', async () => {

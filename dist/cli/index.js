@@ -247,26 +247,107 @@ export async function handleCLI(args) {
             break;
         }
         case 'click': {
-            const selector = args[1];
+            let selector;
             let waitForMs = 0;
-            for (let i = 2; i < args.length; i++) {
-                if ((args[i] === '--wait-for' || args[i] === '-w') && args[i + 1]) {
+            const opts = {};
+            for (let i = 1; i < args.length; i++) {
+                const a = args[i];
+                if ((a === '--wait-for' || a === '-w') && args[i + 1])
                     waitForMs = parseMs(args[++i], '--wait-for');
-                }
+                else if (a === '--js')
+                    opts.method = 'js';
+                else if (a === '--double')
+                    opts.clickCount = 2;
+                else if (a === '--right')
+                    opts.button = 'right';
+                else if (a === '--middle')
+                    opts.button = 'middle';
+                else if (a === '--force')
+                    opts.force = true;
+                else if (selector === undefined)
+                    selector = a;
+                else
+                    usage('click', `unexpected argument '${a}'`);
             }
-            if (!selector) {
-                console.error('Usage: btool click <selector> [--wait-for <ms>]');
-                process.exit(1);
-            }
+            if (!selector)
+                usage('click');
             // The daemon answers only after the post-click wait, so give the request that long on top.
-            const res = await DaemonClient.send({ action: 'click', payload: { selector, waitForMs } }, DEFAULT_DAEMON_TIMEOUT_MS + waitForMs);
-            if (res.success) {
-                console.log(`✓ Clicked element: ${selector}`);
+            const res = await DaemonClient.send({ action: 'click', payload: { selector, waitForMs, ...opts } }, DEFAULT_DAEMON_TIMEOUT_MS + waitForMs);
+            report(res, () => `✓ Clicked element: ${selector}`);
+            break;
+        }
+        case 'hover': {
+            const selector = args[1];
+            if (!selector)
+                usage('hover');
+            const res = await DaemonClient.send({ action: 'hover', payload: { selector, force: args.includes('--force') } });
+            report(res, () => `✓ Hovering over ${selector}`);
+            break;
+        }
+        case 'type': {
+            const positional = [];
+            let clear = false;
+            let delayMs;
+            for (let i = 1; i < args.length; i++) {
+                if (args[i] === '--clear')
+                    clear = true;
+                else if (args[i] === '--delay' && args[i + 1])
+                    delayMs = parseMs(args[++i], '--delay');
+                else
+                    positional.push(args[i]);
+            }
+            // `type <text>` types into whatever has focus; `type <selector> <text>` focuses it first.
+            if (positional.length < 1 || positional.length > 2)
+                usage('type');
+            const [selector, text] = positional.length === 2 ? positional : [undefined, positional[0]];
+            const res = await DaemonClient.send({ action: 'type', payload: { selector, text, clear, delayMs } }, DEFAULT_DAEMON_TIMEOUT_MS + (delayMs ?? 0) * [...text].length);
+            report(res, () => `✓ Typed ${[...text].length} characters${selector ? ` into ${selector}` : ''}` +
+                (res.data?.value !== undefined ? ` (value: ${JSON.stringify(res.data.value)})` : ''));
+            break;
+        }
+        case 'press': {
+            let key;
+            let selector;
+            for (let i = 1; i < args.length; i++) {
+                if (args[i] === '--on' && args[i + 1])
+                    selector = args[++i];
+                else if (key === undefined)
+                    key = args[i];
+                else
+                    usage('press', `unexpected argument '${args[i]}'`);
+            }
+            if (!key)
+                usage('press');
+            const res = await DaemonClient.send({ action: 'press', payload: { key, selector } });
+            report(res, () => `✓ Pressed ${key}${selector ? ` on ${selector}` : ''}`);
+            break;
+        }
+        case 'select': {
+            const selector = args[1];
+            const values = args.slice(2);
+            if (!selector || values.length === 0)
+                usage('select');
+            const res = await DaemonClient.send({ action: 'select', payload: { selector, values } });
+            report(res, () => `✓ Selected ${res.data.selected.map((v) => JSON.stringify(v)).join(', ')} in ${selector}`);
+            break;
+        }
+        case 'scroll': {
+            const rest = args.slice(1);
+            let payload;
+            if (rest.length === 1 && (rest[0] === 'top' || rest[0] === 'bottom')) {
+                payload = { to: rest[0] };
+            }
+            else if (rest.length === 2 && rest.every((v) => /^-?\d+$/.test(v))) {
+                payload = { deltaX: Number(rest[0]), deltaY: Number(rest[1]) };
+            }
+            else if (rest.length === 1) {
+                payload = { target: rest[0] };
             }
             else {
-                console.error(`✗ Error: ${res.error}`);
-                process.exit(1);
+                usage('scroll');
             }
+            const res = await DaemonClient.send({ action: 'scroll', payload: payload });
+            report(res, () => `✓ Scrolled (page at x=${res.data.scrollX}, y=${res.data.scrollY})`);
             break;
         }
         case 'wait': {
@@ -437,6 +518,29 @@ export async function handleCLI(args) {
     }
 }
 const BROWSERS = ['zen', 'firefox', 'brave'];
+const USAGE = {
+    click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',
+    hover: 'btool hover <selector|id> [--force]',
+    type: 'btool type [<selector|id>] <text> [--clear] [--delay <ms>]',
+    press: 'btool press <key|chord> [--on <selector|id>]   e.g. Enter, Escape, Control+a, Shift+Tab',
+    select: 'btool select <selector|id> <value|label> [more values for a multiple select]',
+    scroll: 'btool scroll <selector|id> | top | bottom | <deltaX> <deltaY>'
+};
+function usage(command, problem) {
+    if (problem)
+        console.error(`✗ Error: ${problem}`);
+    console.error(`Usage: ${USAGE[command]}`);
+    process.exit(1);
+}
+function report(res, ok) {
+    if (res.success) {
+        console.log(ok());
+    }
+    else {
+        console.error(`✗ Error: ${res.error}`);
+        process.exit(1);
+    }
+}
 export function formatNetworkEvent(ev) {
     const tag = ev.state === 'failed'
         ? `[FAILED ${ev.error ?? ''}]`.replace(' ]', ']')
@@ -493,7 +597,12 @@ USAGE:
   btool cookies [get | save <path> | load <path>]
   btool logs [--errors] [--clear]
   btool network [--failed] [--clear]
-  btool click <selector|id> [--wait-for <ms>]
+  btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
+  btool hover <selector|id> [--force]
+  btool type [<selector|id>] <text> [--clear] [--delay <ms>]
+  btool press <key|chord> [--on <selector|id>]
+  btool select <selector|id> <value|label>...
+  btool scroll <selector|id> | top | bottom | <deltaX> <deltaY>
   btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id>
              | --network-idle [ms]   [--timeout <ms>]
   btool fill <selector|id> <value>
@@ -523,6 +632,10 @@ EXAMPLES:
   btool exec "curl -s https://httpbin.org/ip"
   btool exec --timeout 5000 -- make test
   btool click "button.submit" --wait-for 2000
+  btool type "#search" "running shoes" && btool press Enter
+  btool press Control+a --on "#editor"
+  btool select "#country" "New Zealand"
+  btool scroll 0 800
   btool wait "[data-btool-id=\"1\"]" --timeout 10000
   btool wait --text "Welcome back"
   btool wait --url "/dashboard/"
