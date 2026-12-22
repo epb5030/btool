@@ -12,6 +12,8 @@ export declare const CLONED_CHROMIUM_PROFILE = "Default";
 export declare class ProfileManager {
     static resolveProfile(browser: BrowserType, profileNameOrPath?: string): Promise<ResolvedProfile>;
     private static createTempProfile;
+    /** A new temp dir marked with this process as its owner, so the sweep leaves it alone while we run. */
+    static createOwnedTempDir(prefix: string): Promise<string>;
     static hasLiveOwner(dir: string): Promise<boolean>;
     /** Brave user-data-dirs, native and Flatpak. */
     static braveUserDataDirs(): string[];

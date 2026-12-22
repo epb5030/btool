@@ -288,6 +288,27 @@ describe('screenshot', () => {
     await assert.rejects(engine.captureScreenshot(file, { fullPage: true, selector: 'p' }), /either fullPage or selector/);
     await fs.rm(path.dirname(file), { recursive: true });
   });
+
+  test('no path: a temporary file in the session dir, removed on close (#38)', async () => {
+    const engine = new BrowserEngine();
+    (engine as any).cdp = { send: recorder('Page.captureScreenshot').send, close() {} };
+    const a = await engine.captureScreenshot();
+    const b = await engine.captureScreenshot();
+    assert.strictEqual(a.temporary, true);
+    assert.match(path.basename(path.dirname(a.path!)), /^btool-shots-/);
+    assert.strictEqual(path.dirname(a.path!), path.dirname(b.path!), 'one dir per session');
+    assert.deepStrictEqual(await fs.readFile(a.path!), png);
+    await engine.close();
+    await assert.rejects(fs.stat(path.dirname(a.path!)), { code: 'ENOENT' });
+  });
+
+  test('no path and save: false writes nothing and returns the image', async () => {
+    const engine = new BrowserEngine();
+    (engine as any).cdp = { send: recorder('Page.captureScreenshot').send, close() {} };
+    const res = await engine.captureScreenshot(undefined, { save: false });
+    assert.deepStrictEqual(res, { base64: png.toString('base64'), width: 3, height: 2 });
+    assert.strictEqual((engine as any).shots, null);
+  });
 });
 
 describe('waitFor', () => {

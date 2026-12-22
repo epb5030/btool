@@ -139,6 +139,8 @@ export interface ScreenshotOptions {
   fullPage?: boolean;
   /** Only this element (CSS selector or numeric btool ID from `elements`). */
   selector?: string;
+  /** With no output path: false writes no file and only returns the image. Default true. */
+  save?: boolean;
 }
 
 /** A numeric target is a btool element ID from `elements`; anything else is a CSS selector. */
@@ -1344,7 +1346,7 @@ export class BrowserEngine {
   async captureScreenshot(
     outputPath?: string,
     options: ScreenshotOptions = {}
-  ): Promise<{ path: string; base64: string; width?: number; height?: number }> {
+  ): Promise<{ path?: string; temporary?: boolean; base64: string; width?: number; height?: number }> {
     if (options.fullPage && options.selector) throw new Error('Use either fullPage or selector, not both');
     // In document (CSS pixel) coordinates.
     let clip: { x: number; y: number; width: number; height: number } | null = null;
@@ -1396,8 +1398,14 @@ export class BrowserEngine {
     }
 
     const bytes = Buffer.from(base64Data, 'base64');
-    const targetPath = outputPath ? path.resolve(outputPath) : path.join(os.tmpdir(), `btool-screenshot-${Date.now()}.png`);
+    // No path and no file wanted (MCP shows the image inline): write nothing (#38).
+    if (!outputPath && options.save === false) return { base64: base64Data, ...pngSize(bytes) };
+    // No path: into this session's own temp dir, removed on stop (and by the sweep after a
+    // crash), instead of a new btool-screenshot-*.png in /tmp each time that nothing removed.
+    const temporary = !outputPath;
+    const targetPath = outputPath ? path.resolve(outputPath) : path.join(await this.shotsDir(), `screenshot-${Date.now()}.png`);
     await fs.writeFile(targetPath, bytes);
+    if (temporary) return { path: targetPath, temporary, base64: base64Data, ...pngSize(bytes) };
     return { path: targetPath, base64: base64Data, ...pngSize(bytes) };
   }
 
@@ -1535,6 +1543,13 @@ export class BrowserEngine {
     }
   }
 
+  private shots: string | null = null;
+
+  private async shotsDir(): Promise<string> {
+    this.shots ??= await ProfileManager.createOwnedTempDir('btool-shots-');
+    return this.shots;
+  }
+
   private async closeNow(): Promise<void> {
     if (this.bidi) {
       this.bidi.close();
@@ -1555,6 +1570,10 @@ export class BrowserEngine {
         // ignore cleanup error
       }
       this.resolvedProfile = null;
+    }
+    if (this.shots) {
+      await fs.rm(this.shots, { recursive: true, force: true }).catch(() => {});
+      this.shots = null;
     }
     this.currentContextId = null;
     this.activeBrowser = null;

@@ -211,7 +211,9 @@ export class DaemonServer {
                 }
                 case 'screenshot': {
                     const { path: target, fullPage, selector, includeData } = req.payload || {};
-                    const { base64, ...shot } = await this.engine.captureScreenshot(target, { fullPage, selector });
+                    // Returned inline with no path asked for: no file is needed (#38).
+                    const save = !(includeData && !target);
+                    const { base64, ...shot } = await this.engine.captureScreenshot(target, { fullPage, selector, save });
                     // The image is already on disk; only send it back when asked (MCP shows it inline).
                     return { success: true, data: includeData ? { ...shot, base64 } : shot };
                 }

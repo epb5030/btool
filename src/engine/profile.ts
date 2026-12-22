@@ -72,7 +72,12 @@ export class ProfileManager {
   }
 
   private static async createTempProfile(browser: BrowserType, kind: 'ephemeral' | 'cloned'): Promise<string> {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), `btool-${browser}-${kind}-`));
+    return this.createOwnedTempDir(`btool-${browser}-${kind}-`);
+  }
+
+  /** A new temp dir marked with this process as its owner, so the sweep leaves it alone while we run. */
+  static async createOwnedTempDir(prefix: string): Promise<string> {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
     await fs.writeFile(path.join(dir, OWNER_FILE), String(process.pid), { flag: 'wx', mode: 0o600 });
     return dir;
   }

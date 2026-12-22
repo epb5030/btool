@@ -93,6 +93,15 @@ describe('daemon request handling', () => {
     return (req: any) => server.handle(req);
   }
 
+  test('screenshot: no file when returned inline without a path; otherwise saved (#38)', async () => {
+    const calls: any[] = [];
+    const handle = serverWithEngine({ captureScreenshot: async (...a: any[]) => { calls.push(a); return { base64: 'AA==', width: 1, height: 1 }; } });
+    await handle({ action: 'screenshot', payload: { includeData: true } });
+    await handle({ action: 'screenshot', payload: { includeData: true, path: '/x/a.png' } });
+    await handle({ action: 'screenshot', payload: {} });
+    assert.deepStrictEqual(calls.map(([p, o]) => [p, o.save]), [[undefined, false], ['/x/a.png', true], [undefined, true]]);
+  });
+
   test('click passes waitForMs through to the engine', async () => {
     const calls: any[] = [];
     const handle = serverWithEngine({ click: async (...a: any[]) => { calls.push(a); } });

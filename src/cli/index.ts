@@ -161,7 +161,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
       if (res.success) {
         const size = res.data.width ? ` (${res.data.width}x${res.data.height})` : '';
-        console.log(`✓ Screenshot saved: ${res.data.path}${size}`);
+        console.log(`✓ Screenshot saved: ${res.data.path}${size}${res.data.temporary ? ' (temporary: removed by btool stop; use -o to keep it)' : ''}`);
       } else {
         console.error(`✗ Error: ${res.error}`);
         process.exit(1);

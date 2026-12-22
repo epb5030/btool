@@ -54,6 +54,8 @@ export interface ScreenshotOptions {
     fullPage?: boolean;
     /** Only this element (CSS selector or numeric btool ID from `elements`). */
     selector?: string;
+    /** With no output path: false writes no file and only returns the image. Default true. */
+    save?: boolean;
 }
 /** A numeric target is a btool element ID from `elements`; anything else is a CSS selector. */
 export declare function toSelector(target: string): string;
@@ -287,7 +289,8 @@ export declare class BrowserEngine {
      * `selector` (CSS or a btool element ID) just that element's box, scrolled into view.
      */
     captureScreenshot(outputPath?: string, options?: ScreenshotOptions): Promise<{
-        path: string;
+        path?: string;
+        temporary?: boolean;
         base64: string;
         width?: number;
         height?: number;
@@ -315,5 +318,7 @@ export declare class BrowserEngine {
      */
     private static terminate;
     close(): Promise<void>;
+    private shots;
+    private shotsDir;
     private closeNow;
 }

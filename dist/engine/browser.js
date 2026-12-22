@@ -2,7 +2,6 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
@@ -1336,8 +1335,16 @@ export class BrowserEngine {
             throw new Error('Failed to retrieve screenshot data from browser');
         }
         const bytes = Buffer.from(base64Data, 'base64');
-        const targetPath = outputPath ? path.resolve(outputPath) : path.join(os.tmpdir(), `btool-screenshot-${Date.now()}.png`);
+        // No path and no file wanted (MCP shows the image inline): write nothing (#38).
+        if (!outputPath && options.save === false)
+            return { base64: base64Data, ...pngSize(bytes) };
+        // No path: into this session's own temp dir, removed on stop (and by the sweep after a
+        // crash), instead of a new btool-screenshot-*.png in /tmp each time that nothing removed.
+        const temporary = !outputPath;
+        const targetPath = outputPath ? path.resolve(outputPath) : path.join(await this.shotsDir(), `screenshot-${Date.now()}.png`);
         await fs.writeFile(targetPath, bytes);
+        if (temporary)
+            return { path: targetPath, temporary, base64: base64Data, ...pngSize(bytes) };
         return { path: targetPath, base64: base64Data, ...pngSize(bytes) };
     }
     /** Every cookie in the browser, in btool's own format (see cookies.ts). */
@@ -1481,6 +1488,11 @@ export class BrowserEngine {
             this.closing = false;
         }
     }
+    shots = null;
+    async shotsDir() {
+        this.shots ??= await ProfileManager.createOwnedTempDir('btool-shots-');
+        return this.shots;
+    }
     async closeNow() {
         if (this.bidi) {
             this.bidi.close();
@@ -1502,6 +1514,10 @@ export class BrowserEngine {
                 // ignore cleanup error
             }
             this.resolvedProfile = null;
+        }
+        if (this.shots) {
+            await fs.rm(this.shots, { recursive: true, force: true }).catch(() => { });
+            this.shots = null;
         }
         this.currentContextId = null;
         this.activeBrowser = null;
