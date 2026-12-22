@@ -99,11 +99,15 @@ export class ShellRunner {
         clearTimeout(timer);
         clearTimeout(killTimer);
         clearTimeout(graceTimer);
-        // Stop reading: anything a background process writes from now on is not this command's.
-        child.stdout.removeAllListeners('data');
-        child.stderr.removeAllListeners('data');
-        child.stdout.destroy();
-        child.stderr.destroy();
+        // Stop collecting: anything a background process writes from now on is not this command's.
+        // Keep draining (and discarding) rather than closing the pipes, or its next write would
+        // kill it with SIGPIPE; unref so the open pipes don't keep this process alive.
+        for (const stream of [child.stdout, child.stderr]) {
+          stream.removeAllListeners('data');
+          stream.on('error', () => {});
+          stream.resume();
+          (stream as unknown as { unref?: () => void }).unref?.();
+        }
         let stderr = Buffer.concat(err).toString().trim();
         let exitCode: number;
         if (timedOut) {
