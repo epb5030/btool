@@ -1,4 +1,5 @@
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
+import { CookieLoadFailure, StoredCookie } from './cookies.js';
 import { A11yNode } from './a11y.js';
 import { MouseButton } from './input.js';
 /** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
@@ -291,9 +292,21 @@ export declare class BrowserEngine {
         width?: number;
         height?: number;
     }>;
-    getCookies(): Promise<any[]>;
-    saveCookies(filePath: string): Promise<string>;
-    loadCookies(filePath: string): Promise<number>;
+    /** Every cookie in the browser, in btool's own format (see cookies.ts). */
+    getCookies(): Promise<StoredCookie[]>;
+    /** Written 0600: the file can hold login sessions. */
+    saveCookies(filePath: string): Promise<{
+        path: string;
+        count: number;
+    }>;
+    /**
+     * Load a file saved by either browser (or an older btool). Each cookie that can't be set is
+     * reported rather than skipped or half-set through document.cookie (#37).
+     */
+    loadCookies(filePath: string): Promise<{
+        loaded: number;
+        failed: CookieLoadFailure[];
+    }>;
     getLogs(clear?: boolean, errorsOnly?: boolean): LogEntry[];
     getNetwork(clear?: boolean, failedOnly?: boolean): NetworkEvent[];
     /**

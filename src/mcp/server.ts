@@ -298,15 +298,15 @@ export function createMcpServer(backend: Backend): McpServer {
     description: 'Save the session\'s cookies to a JSON file (they may include login sessions: keep the file private)',
     shape: { path: z.string().describe('File to write, e.g. cookies.json') },
     request: ({ path: file }) => ({ action: 'cookies-save', payload: { path: path.resolve(file) } }),
-    result: (data) => ({ path: data?.path, message: `Cookies saved to ${data?.path}` })
+    result: (data) => ({ path: data?.path, count: data?.count, message: `Saved ${data?.count} cookies to ${data?.path}` })
   });
 
   register({
     name: 'browser_cookies_load',
-    description: 'Load cookies from a JSON file written by browser_cookies_save (or `btool cookies save`)',
+    description: 'Load cookies from a JSON file written by browser_cookies_save (or `btool cookies save`), from either browser. Cookies that could not be set are listed in failed',
     shape: { path: z.string().describe('File to read') },
     request: ({ path: file }) => ({ action: 'cookies-load', payload: { path: path.resolve(file) } }),
-    result: (data) => ({ loaded: data?.loaded, message: `Loaded ${data?.loaded} cookies` })
+    result: (data) => ({ loaded: data?.loaded, failed: data?.failed ?? [], message: `Loaded ${data?.loaded} cookies${data?.failed?.length ? `; ${data.failed.length} could not be set` : ''}` })
   });
 
   server.tool(

@@ -241,12 +241,11 @@ export class DaemonServer {
           return { success: true, data: cookies };
         }
         case 'cookies-save': {
-          const savedPath = await this.engine.saveCookies(req.payload.path);
-          return { success: true, data: { path: savedPath } };
+          const saved = await this.engine.saveCookies(req.payload.path);
+          return { success: true, data: saved };
         }
         case 'cookies-load': {
-          const count = await this.engine.loadCookies(req.payload.path);
-          return { success: true, data: { loaded: count } };
+          return { success: true, data: await this.engine.loadCookies(req.payload.path) };
         }
         case 'logs': {
           const logs = this.engine.getLogs(Boolean(req.payload?.clear), Boolean(req.payload?.errorsOnly));

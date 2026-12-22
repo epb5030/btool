@@ -9,7 +9,7 @@ Cross-browser CLI & Model Context Protocol (MCP) automation tool with integrated
 - **Interactive Element Tagging**: Automatic numbered labels for links, buttons, and inputs for easy clicking (`btool click 1`).
 - **Full Viewport Screenshots**: Capture screenshots directly via `btool screenshot [-o path]`.
 - **Profile Attachment & Lock Avoidance**: Attach directly to your personal everyday profiles (e.g. `btool start --profile default`) with automatic safe cloning if your browser is actively open.
-- **Cookie & Session Management**: Save and load authentication cookies to/from JSON.
+- **Cookie & Session Management**: Save and load every cookie in the browser to/from JSON (written 0600). Files move between Zen/Firefox and Brave; cookies that can't be set are listed.
 - **Event Streaming**: Live tracking of browser console logs (`btool logs`) and network requests (`btool network`).
 - **Zero-Latency Daemon**: Runs a background Unix domain socket (`~/.btool.sock`) so CLI commands share the same live browser session.
 - **Built-in CLI Command Execution**: Run terminal commands (`btool exec`) and pipe data between shell processes and the browser DOM.

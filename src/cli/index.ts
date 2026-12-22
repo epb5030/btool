@@ -204,7 +204,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         const targetPath = args[2] || 'cookies.json';
         const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
         if (res.success) {
-          console.log(`✓ Cookies saved to: ${res.data.path}`);
+          console.log(`✓ Saved ${res.data.count} cookies to: ${res.data.path} (keep it private: it can hold logins)`);
         } else {
           console.error(`✗ Error: ${res.error}`);
           process.exit(1);
@@ -217,7 +217,10 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
         const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
         if (res.success) {
-          console.log(`✓ Loaded ${res.data.loaded} cookies.`);
+          const failed: Array<{ name: string; domain?: string; error: string }> = res.data.failed ?? [];
+          console.log(`${failed.length ? '⚠' : '✓'} Loaded ${res.data.loaded} cookies.${failed.length ? ` ${failed.length} could not be set:` : ''}`);
+          for (const f of failed) console.log(`  ${f.name}${f.domain ? ` (${f.domain})` : ''}: ${f.error}`);
+          if (failed.length) process.exit(1);
         } else {
           console.error(`✗ Error: ${res.error}`);
           process.exit(1);

@@ -8,6 +8,7 @@ import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
 import { Capture } from './capture.js';
 import { withDeepDom } from './dom.js';
+import { fromBiDiCookie, fromCdpCookie, normalizeCookie, toBiDiCookie, toCdpCookie } from './cookies.js';
 import { A11Y_SCRIPT, formatA11y } from './a11y.js';
 import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
 function deserializeBiDiValue(remoteValue) {
@@ -1339,55 +1340,98 @@ export class BrowserEngine {
         await fs.writeFile(targetPath, bytes);
         return { path: targetPath, base64: base64Data, ...pngSize(bytes) };
     }
+    /** Every cookie in the browser, in btool's own format (see cookies.ts). */
     async getCookies() {
         if (this.bidi) {
             try {
                 const res = await this.bidi.send('storage.getCookies', {});
-                return deserializeBiDiValue(res?.cookies || []);
+                return (res?.cookies || []).map(fromBiDiCookie);
             }
             catch {
+                // A build without storage.getCookies: only the current page's script-visible cookies.
                 const raw = await this.evaluate('document.cookie');
                 return String(raw || '').split(';').map((c) => c.trim()).filter(Boolean).map((c) => {
                     const [name, ...rest] = c.split('=');
-                    return { name, value: rest.join('=') };
+                    return normalizeCookie({ name, value: rest.join('=') });
                 });
             }
         }
         else if (this.cdp) {
-            const res = await this.cdp.send('Network.getCookies');
-            return res?.cookies || [];
+            // Network.getCookies only returns the current page's cookies (#36); these are browser-wide.
+            let res;
+            try {
+                res = await this.cdp.send('Storage.getCookies', {}, { browserLevel: true });
+            }
+            catch {
+                res = await this.cdp.send('Network.getAllCookies');
+            }
+            return (res?.cookies || []).map(fromCdpCookie);
         }
-        return [];
+        throw this.notConnected();
     }
+    /** Written 0600: the file can hold login sessions. */
     async saveCookies(filePath) {
         const cookies = await this.getCookies();
         const absPath = path.resolve(filePath);
-        await fs.writeFile(absPath, JSON.stringify(cookies, null, 2));
-        return absPath;
+        await fs.writeFile(absPath, JSON.stringify(cookies, null, 2) + '\n', { mode: 0o600 });
+        await fs.chmod(absPath, 0o600); // the mode above only applies to a new file
+        return { path: absPath, count: cookies.length };
     }
+    /**
+     * Load a file saved by either browser (or an older btool). Each cookie that can't be set is
+     * reported rather than skipped or half-set through document.cookie (#37).
+     */
     async loadCookies(filePath) {
+        if (!this.bidi && !this.cdp)
+            throw this.notConnected();
         const absPath = path.resolve(filePath);
         const data = JSON.parse(await fs.readFile(absPath, 'utf-8'));
         if (!Array.isArray(data))
             throw new Error('Cookies file must contain an array of cookies');
-        let loaded = 0;
-        for (const c of data) {
-            if (this.bidi && c.name && c.value) {
-                try {
-                    await this.bidi.send('storage.setCookie', { cookie: c });
-                    loaded++;
-                }
-                catch {
-                    await this.evaluate(`document.cookie = ${JSON.stringify(`${c.name}=${c.value}; path=${c.path || '/'}`)}`);
-                    loaded++;
-                }
+        // A cookie saved without a domain (document.cookie fallback) goes to the current page.
+        let pageUrl;
+        if (data.some((c) => !c?.domain)) {
+            try {
+                pageUrl = String(await this.evaluate('location.href'));
             }
-            else if (this.cdp && c.name && c.value) {
-                await this.cdp.send('Network.setCookie', c);
-                loaded++;
+            catch {
+                // no page to take it from: those cookies fail below
             }
         }
-        return loaded;
+        let pageHost;
+        try {
+            pageHost = pageUrl ? new URL(pageUrl).hostname || undefined : undefined;
+        }
+        catch {
+            pageHost = undefined;
+        }
+        let loaded = 0;
+        const failed = [];
+        for (const raw of data) {
+            let cookie;
+            try {
+                cookie = normalizeCookie(raw);
+                if (this.bidi) {
+                    await this.bidi.send('storage.setCookie', { cookie: toBiDiCookie(cookie, pageHost) });
+                }
+                else {
+                    if (!cookie.domain && !pageHost)
+                        throw new Error('no domain, and the current page has none to use');
+                    const res = await this.cdp.send('Network.setCookie', toCdpCookie(cookie, pageUrl));
+                    if (res?.success === false)
+                        throw new Error('the browser refused it');
+                }
+                loaded++;
+            }
+            catch (err) {
+                const failure = { name: cookie?.name ?? String(raw?.name ?? '?'), error: String(err?.message ?? err).split('\n')[0] };
+                const domain = cookie?.domain ?? raw?.domain;
+                if (domain)
+                    failure.domain = domain;
+                failed.push(failure);
+            }
+        }
+        return { loaded, failed };
     }
     getLogs(clear = false, errorsOnly = false) {
         return this.capture.getLogs(clear, errorsOnly);
