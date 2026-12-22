@@ -73,6 +73,19 @@ describe('ShellRunner', () => {
     }
   });
 
+  test('a background process that writes after exec returns is not killed by a closed pipe', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'btool-bg-'));
+    const alive = path.join(dir, 'alive');
+    try {
+      const res = await ShellRunner.run(`(sleep 0.5; echo late; echo late >&2; touch ${alive}) & echo started`);
+      assert.strictEqual(res.stdout, 'started');
+      await new Promise((r) => setTimeout(r, 1500));
+      await fs.stat(alive); // throws if the write killed it (SIGPIPE)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('output written just before the shell exits is still collected', async () => {
     const res = await ShellRunner.run('seq 1 20000');
     assert.strictEqual(res.stdout.split('\n').length, 20000);
