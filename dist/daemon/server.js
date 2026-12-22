@@ -12,9 +12,14 @@ export { socketPath };
  */
 export function redactError(error) {
     const line = String(error ?? '').split('\n')[0];
+    // A page script's exception message is page or script text: keep only its type.
+    const script = /^(Page script error: )(?:(?:Uncaught )?([A-Za-z]*Error|DOMException)\b)?/.exec(line);
+    if (script)
+        return `${script[1]}${script[2] ?? 'exception'}: …`;
     const redacted = line
         .replace(/"(?:[^"\\]|\\.)*"/g, '"…"')
-        .replace(/'(?:[^'\\]|\\.)*'/g, "'…'")
+        // Single quotes only as quotes, not apostrophes ("isn't", "it's").
+        .replace(/(?<![\p{L}\p{N}])'(?:[^'\\]|\\.)*'(?![\p{L}\p{N}])/gu, "'…'")
         .replace(/`(?:[^`\\]|\\.)*`/g, '`…`')
         // A URL's path and query can carry tokens (e.g. "Navigation to <url> failed"): keep the origin only
         // (no user:password@ either).

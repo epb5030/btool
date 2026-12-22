@@ -203,9 +203,14 @@ describe('daemon log hygiene', () => {
 
   test('logged errors keep their shape but not quoted values', () => {
     assert.strictEqual(redactError('Field #pw did not accept "hunter2" (value is "")'), 'Field #pw did not accept "…" (value is "…")');
-    assert.strictEqual(redactError("Page script error: Error: no 'secret' here\n    at x"), "Page script error: Error: no '…' here");
+    assert.strictEqual(redactError("Navigation to 'x' failed\n    at x"), "Navigation to '…' failed");
     assert.strictEqual(redactError('a'.repeat(300)).length, 200);
     assert.strictEqual(redactError(undefined), '');
+    // Apostrophes are not quotes.
+    assert.strictEqual(redactError("Element #b isn't visible; it's covered by 'x'"), "Element #b isn't visible; it's covered by '…'");
+    // A page script's exception message is page text: only its type is kept.
+    assert.strictEqual(redactError('Page script error: TypeError: secret is not a function'), 'Page script error: TypeError: …');
+    assert.strictEqual(redactError('Page script error: Uncaught my token 123'), 'Page script error: exception: …');
     assert.strictEqual(redactError('Navigation to https://example.com/login?token=abc123 failed: net::ERR_ABORTED'),
       'Navigation to https://example.com/… failed: net::ERR_ABORTED');
     assert.strictEqual(redactError('Navigation to http://bob:pw@host:8080 failed'), 'Navigation to http://host:8080/… failed');

@@ -470,9 +470,13 @@ export async function handleCLI(args: string[]): Promise<void> {
       let cwd = process.cwd(); // run where the user is, not where the daemon was started
       let i = 1;
       for (; i < args.length; i++) {
-        if ((args[i] === '--timeout' || args[i] === '-t') && args[i + 1]) {
+        if ((args[i] === '--timeout' || args[i] === '-t' || args[i] === '--cwd') && args[i + 1] === undefined) {
+          console.error(`✗ ${args[i]} needs a value`);
+          process.exit(1);
+        }
+        if (args[i] === '--timeout' || args[i] === '-t') {
           timeoutMs = parseMs(args[++i], '--timeout');
-        } else if (args[i] === '--cwd' && args[i + 1]) {
+        } else if (args[i] === '--cwd') {
           cwd = path.resolve(args[++i]);
         } else if (args[i] === '--') {
           i++;
