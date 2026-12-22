@@ -133,6 +133,10 @@ export declare class BrowserEngine {
     private tabOrder;
     /** CDP sessions already attached and enabled, by target id. */
     private cdpSessions;
+    /** CDP sessions attached with only Page enabled (enough to hear dialogs), by target id. */
+    private cdpAttached;
+    /** One attach per tab, even when a new tab is followed while it is still being attached. */
+    private cdpSessionFor;
     /** BiDi iframe context -> parent context. */
     private frameParent;
     /** The tab (top-level context) a BiDi context belongs to. */
@@ -319,6 +323,7 @@ export declare class BrowserEngine {
     private static terminate;
     close(): Promise<void>;
     private shots;
+    /** Cached as a promise, so screenshots taken at the same time share one dir. */
     private shotsDir;
     private closeNow;
 }

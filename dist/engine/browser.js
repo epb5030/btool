@@ -399,8 +399,14 @@ export class BrowserEngine {
             const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
             this.tabOrder = targetInfos.filter((t) => t.type === 'page').map((t) => t.targetId);
             this.cdp.on('Target.targetCreated', (p) => {
-                if (p?.targetInfo?.type === 'page')
-                    this.onTabOpened(p.targetInfo.targetId, p.targetInfo.openerId ?? null);
+                if (p?.targetInfo?.type !== 'page')
+                    return;
+                const id = p.targetInfo.targetId;
+                // Attach at once, so a dialog in a tab btool never switched to is still answered;
+                // otherwise that tab stays frozen and switching to it hangs.
+                if (!this.cdpSessions.has(id))
+                    this.cdpSessionFor(id).catch(() => { });
+                this.onTabOpened(id, p.targetInfo.openerId ?? null);
             });
             this.cdp.on('Target.targetDestroyed', (p) => this.onTabClosed(p?.targetId));
             await this.cdp.send('Target.setDiscoverTargets', { discover: true }, { browserLevel: true });
@@ -423,6 +429,24 @@ export class BrowserEngine {
     tabOrder = [];
     /** CDP sessions already attached and enabled, by target id. */
     cdpSessions = new Map();
+    /** CDP sessions attached with only Page enabled (enough to hear dialogs), by target id. */
+    cdpAttached = new Map();
+    /** One attach per tab, even when a new tab is followed while it is still being attached. */
+    cdpSessionFor(targetId) {
+        let attached = this.cdpAttached.get(targetId);
+        if (!attached) {
+            const cdp = this.cdp;
+            attached = (async () => {
+                const sessionId = await cdp.attachToTarget(targetId);
+                // Page.enable makes the browser report dialogs on this session, including one already open.
+                await cdp.send('Page.enable', {}, { sessionId });
+                return sessionId;
+            })();
+            attached.catch(() => this.cdpAttached.delete(targetId));
+            this.cdpAttached.set(targetId, attached);
+        }
+        return attached;
+    }
     /** BiDi iframe context -> parent context. */
     frameParent = new Map();
     /** The tab (top-level context) a BiDi context belongs to. */
@@ -451,6 +475,7 @@ export class BrowserEngine {
             return;
         this.tabOrder = this.tabOrder.filter((t) => t !== id);
         this.cdpSessions.delete(id);
+        this.cdpAttached.delete(id);
         // If the current tab went away (a popup closed itself), carry on in the last one left.
         if (id === this.currentTabId && this.tabOrder.length > 0) {
             this.switchTab(this.tabOrder[this.tabOrder.length - 1]).catch(() => { });
@@ -528,7 +553,7 @@ export class BrowserEngine {
             if (this.cdp.targetId !== tab.id) {
                 let session = this.cdpSessions.get(tab.id);
                 if (!session) {
-                    session = await this.cdp.attachToTarget(tab.id);
+                    session = await this.cdpSessionFor(tab.id);
                     this.cdp.useSession(tab.id, session);
                     await this.enableCdpSession();
                     this.cdpSessions.set(tab.id, session);
@@ -590,6 +615,7 @@ export class BrowserEngine {
             await this.cdp.send('Target.closeTarget', { targetId: tab.id }, { browserLevel: true });
         this.tabOrder = this.tabOrder.filter((t) => t !== tab.id);
         this.cdpSessions.delete(tab.id);
+        this.cdpAttached.delete(tab.id);
         const current = (await this.listTabs()).find((t) => t.active);
         return { closed: tab.id, current };
     }
@@ -1380,8 +1406,15 @@ export class BrowserEngine {
     async saveCookies(filePath) {
         const cookies = await this.getCookies();
         const absPath = path.resolve(filePath);
-        await fs.writeFile(absPath, JSON.stringify(cookies, null, 2) + '\n', { mode: 0o600 });
-        await fs.chmod(absPath, 0o600); // the mode above only applies to a new file
+        // Made private before anything is written: open's mode only applies to a new file.
+        const file = await fs.open(absPath, 'w', 0o600);
+        try {
+            await file.chmod(0o600);
+            await file.writeFile(JSON.stringify(cookies, null, 2) + '\n');
+        }
+        finally {
+            await file.close();
+        }
         return { path: absPath, count: cookies.length };
     }
     /**
@@ -1489,8 +1522,9 @@ export class BrowserEngine {
         }
     }
     shots = null;
-    async shotsDir() {
-        this.shots ??= await ProfileManager.createOwnedTempDir('btool-shots-');
+    /** Cached as a promise, so screenshots taken at the same time share one dir. */
+    shotsDir() {
+        this.shots ??= ProfileManager.createOwnedTempDir('btool-shots-');
         return this.shots;
     }
     async closeNow() {
@@ -1516,14 +1550,17 @@ export class BrowserEngine {
             this.resolvedProfile = null;
         }
         if (this.shots) {
-            await fs.rm(this.shots, { recursive: true, force: true }).catch(() => { });
+            const dir = await this.shots.catch(() => null);
             this.shots = null;
+            if (dir)
+                await fs.rm(dir, { recursive: true, force: true }).catch(() => { });
         }
         this.currentContextId = null;
         this.activeBrowser = null;
         this.debugPort = null;
         this.tabOrder = [];
         this.cdpSessions.clear();
+        this.cdpAttached.clear();
         this.frameParent.clear();
     }
 }

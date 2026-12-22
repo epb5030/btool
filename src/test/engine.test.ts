@@ -302,6 +302,15 @@ describe('screenshot', () => {
     await assert.rejects(fs.stat(path.dirname(a.path!)), { code: 'ENOENT' });
   });
 
+  test('screenshots taken at the same time share one session dir', async () => {
+    const engine = new BrowserEngine();
+    (engine as any).cdp = { send: recorder('Page.captureScreenshot').send, close() {} };
+    const [a, b] = await Promise.all([engine.captureScreenshot(), engine.captureScreenshot()]);
+    assert.strictEqual(path.dirname(a.path!), path.dirname(b.path!));
+    await engine.close();
+    await assert.rejects(fs.stat(path.dirname(a.path!)), { code: 'ENOENT' });
+  });
+
   test('no path and save: false writes nothing and returns the image', async () => {
     const engine = new BrowserEngine();
     (engine as any).cdp = { send: recorder('Page.captureScreenshot').send, close() {} };

@@ -34,4 +34,25 @@ describe('dialogs never stay open (#34)', () => {
     (engine as any).onCdpDialog({ type: 'alert', message: 'x' }, 'S');
     assert.deepStrictEqual(engine.getLogs(false, true), []);
   });
+
+  test('CDP: a tab is attached once, with Page enabled, and switching to it reuses that session', async () => {
+    const engine = new BrowserEngine();
+    const calls: string[] = [];
+    let attaches = 0;
+    const cdp: any = {
+      targetId: 'T1',
+      attachToTarget: async (id: string) => { attaches++; calls.push(`attach ${id}`); return `S-${id}`; },
+      useSession(targetId: string, sessionId: string) { this.targetId = targetId; calls.push(`use ${sessionId}`); },
+      send: async (method: string, _p: any, options?: any) => { calls.push(`${method}${options?.sessionId ? ` @${options.sessionId}` : ''}`); return {}; }
+    };
+    (engine as any).cdp = cdp;
+    (engine as any).tabOrder = ['T1', 'T2'];
+    const [a, b] = await Promise.all([(engine as any).cdpSessionFor('T2'), (engine as any).cdpSessionFor('T2')]);
+    assert.deepStrictEqual([a, b, attaches], ['S-T2', 'S-T2', 1]);
+    assert.ok(calls.includes('Page.enable @S-T2'), 'dialogs are reported on the new session');
+    await engine.switchTab('T2');
+    assert.strictEqual(attaches, 1);
+    assert.ok(calls.includes('use S-T2'));
+    assert.ok(calls.includes('Runtime.enable'), 'switching still enables the rest');
+  });
 });
