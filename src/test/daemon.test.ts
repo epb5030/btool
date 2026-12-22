@@ -206,6 +206,9 @@ describe('daemon log hygiene', () => {
     assert.strictEqual(redactError("Page script error: Error: no 'secret' here\n    at x"), "Page script error: Error: no '…' here");
     assert.strictEqual(redactError('a'.repeat(300)).length, 200);
     assert.strictEqual(redactError(undefined), '');
+    assert.strictEqual(redactError('Navigation to https://example.com/login?token=abc123 failed: net::ERR_ABORTED'),
+      'Navigation to https://example.com/… failed: net::ERR_ABORTED');
+    assert.strictEqual(redactError('Navigation to http://bob:pw@host:8080 failed'), 'Navigation to http://host:8080/… failed');
   });
 
   test('a failed request is logged without the value it carried', async () => {
