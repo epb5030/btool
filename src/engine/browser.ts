@@ -1379,7 +1379,6 @@ export class BrowserEngine {
     else await this.dispatchCdp(calls!);
   }
 
-  /** Choose options of a <select> by value or visible label; several for a multiple select. */
   /**
    * Set the files of an <input type=file> (#41), as choosing them in the file picker would
    * (which automation can't drive): the browser fires input and change. Paths are resolved
@@ -1439,6 +1438,7 @@ export class BrowserEngine {
     `));
   }
 
+  /** Choose options of a <select> by value or visible label; several for a multiple select. */
   async select(target: string, values: string[]): Promise<{ selected: string[] }> {
     if (values.length === 0) throw new Error('Give at least one option value or label');
     const selector = toSelector(target);
