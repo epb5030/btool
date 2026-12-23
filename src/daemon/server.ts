@@ -8,7 +8,7 @@ import { probeDaemon } from './client.js';
 export { socketPath };
 
 export interface DaemonRequest {
-  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog' | 'viewport' | 'pdf' | 'upload';
+  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog' | 'viewport' | 'pdf' | 'upload' | 'route';
   payload?: any;
 }
 
@@ -302,6 +302,13 @@ export class DaemonServer {
           const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
           const result = await this.engine.waitFor({ selector, gone, text, url, networkIdleMs }, timeout);
           return { success: true, data: { ...result, selector, waited: true } };
+        }
+        case 'route': {
+          const { op = 'list', route, ref } = req.payload || {};
+          if (op === 'add') return { success: true, data: { added: await this.engine.addRoute(route), routes: this.engine.listRoutes() } };
+          if (op === 'remove') return { success: true, data: { removed: await this.engine.removeRoutes(ref), routes: this.engine.listRoutes() } };
+          if (op === 'list') return { success: true, data: { routes: this.engine.listRoutes() } };
+          return { success: false, error: `Unknown route op '${op}': use add, remove or list` };
         }
         case 'upload': {
           const { selector, files } = req.payload || {};

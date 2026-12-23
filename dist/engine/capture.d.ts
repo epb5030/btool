@@ -22,6 +22,8 @@ export interface NetworkEvent {
     /** Wall-clock start, ms since the epoch. */
     timestamp: number;
     durationMs?: number;
+    /** Handled by a route (#45): "blocked" or "mocked", with the route id. */
+    route?: string;
 }
 export declare const MAX_ENTRIES = 500;
 export declare class Capture {
@@ -59,6 +61,13 @@ export declare class Capture {
     /** An alert/confirm/prompt/beforeunload the page opened, and what was done with it. */
     onDialog(kind: string, message: string, outcome: string, url?: string): void;
     private addLog;
+    /** Routes that handled a request before its start event arrived, by key. */
+    private routedEarly;
+    /**
+     * Note that a route handled this request: CDP key = the Network requestId (Fetch's
+     * networkId); BiDi key = `${request}:${redirectCount}`, as onBiDi builds it.
+     */
+    markRouted(key: string, route: string): void;
     private startRequest;
     private finish;
     static readonly BIDI_EVENTS: string[];

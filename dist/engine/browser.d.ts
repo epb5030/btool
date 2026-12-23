@@ -1,4 +1,5 @@
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
+import { Route, RouteSpec } from './routes.js';
 import { CookieLoadFailure, StoredCookie } from './cookies.js';
 import { A11yNode } from './a11y.js';
 import { MouseButton } from './input.js';
@@ -143,6 +144,20 @@ export declare class BrowserEngine {
      * dismissed, the safe answer, as if the user pressed Cancel.
      */
     static acceptsDialog(kind: string): boolean;
+    private routes;
+    /** BiDi: the intercept id while routes exist. */
+    private bidiIntercept;
+    private bidiRouting;
+    addRoute(spec: RouteSpec): Promise<Route>;
+    removeRoutes(ref?: string | number): Promise<number>;
+    listRoutes(): Route[];
+    /** Intercept requests only while there is a route: interception slows every request down. */
+    private syncInterception;
+    private syncCdpFetch;
+    /** Fetch.requestPaused, from any tab: block, mock or let it through. */
+    private onCdpRequestPaused;
+    /** network.beforeRequestSent for an intercepted request: block, mock or let it through. */
+    private onBiDiRequest;
     private viewport;
     get viewportSetting(): Viewport | undefined;
     /** What the page sees: its window size and pixel ratio. */

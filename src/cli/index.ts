@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS, rotateLogIfLarge } from '../daemon/client.js';
 import { DaemonServer, DaemonRequest, DaemonResponse, describeDialog } from '../daemon/server.js';
 import { parseViewport, type PendingDialog, type Viewport } from '../engine/browser.js';
+import { contentTypeForFile } from '../engine/routes.js';
 import { logPath, socketPath } from '../daemon/paths.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
 
@@ -18,6 +19,8 @@ const VALUE_FLAGS: Record<string, string[]> = {
   start: ['--browser', '--profile', '--port', '--viewport'],
   viewport: ['--scale'],
   pdf: ['-o', '--output', '--format'],
+  block: ['--method'],
+  mock: ['--status', '--body', '--body-file', '--content-type', '--header', '--method'],
   screenshot: ['-o', '--output', '--selector', '-s'],
   click: ['--wait-for', '-w'],
   type: ['--delay'],
@@ -304,6 +307,68 @@ export async function handleCLI(args: string[]): Promise<void> {
         DEFAULT_DAEMON_TIMEOUT_MS + waitForMs
       );
       report(res, () => `✓ Clicked element: ${selector}`);
+      break;
+    }
+
+    case 'block':
+    case 'mock': {
+      const rest = args.slice(1);
+      const patterns: string[] = [];
+      const spec: Record<string, any> = { action: command };
+      const headers: Record<string, string> = {};
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (a === '--method') spec.method = rest[++i];
+        else if (command === 'mock' && a === '--status') {
+          spec.status = Number(rest[++i]);
+          if (!Number.isInteger(spec.status)) usage('mock', `bad --status '${rest[i] ?? ''}'`);
+        } else if (command === 'mock' && a === '--body') spec.body = rest[++i];
+        else if (command === 'mock' && a === '--body-file') {
+          const file = path.resolve(rest[++i] ?? '');
+          let bytes: Buffer;
+          try {
+            bytes = fs.readFileSync(file);
+          } catch (err: any) {
+            usage('mock', `can't read --body-file: ${err.message}`);
+          }
+          spec.bodyBase64 = bytes!.toString('base64');
+          spec.contentType ??= contentTypeForFile(file);
+        } else if (command === 'mock' && a === '--content-type') spec.contentType = rest[++i];
+        else if (command === 'mock' && a === '--header') {
+          const h = rest[++i] ?? '';
+          const at = h.indexOf(':');
+          if (at <= 0) usage('mock', `bad --header '${h}': use 'Name: value'`);
+          headers[h.slice(0, at).trim()] = h.slice(at + 1).trim();
+        } else if (a.startsWith('--')) usage(command, `unknown option '${a}'`);
+        else patterns.push(a);
+      }
+      if (patterns.length === 0 || (command === 'mock' && patterns.length > 1)) usage(command);
+      if (Object.keys(headers).length) spec.headers = headers;
+      const added: any[] = [];
+      for (const pattern of patterns) {
+        const res = await send({ action: 'route', payload: { op: 'add', route: { ...spec, pattern } } });
+        if (!res.success) report(res, () => '');
+        added.push(res.data.added);
+      }
+      console.log(added.map((r) => `✓ Route ${r.id}: ${describeRoute(r)}`).join('\n'));
+      break;
+    }
+
+    case 'routes': {
+      const res = await send({ action: 'route', payload: { op: 'list' } });
+      report(res, () => res.data.routes.length ? formatRoutes(res.data.routes) : 'No routes: every request goes through.');
+      break;
+    }
+
+    case 'unroute': {
+      const ref = args[1] === '--all' ? undefined : args[1];
+      if (args[1] === undefined) usage('unroute');
+      const res = await send({ action: 'route', payload: { op: 'remove', ref } });
+      if (res.success && res.data.removed === 0 && ref !== undefined) {
+        console.error(`✗ Error: no route ${/^\d+$/.test(ref) ? ref : `with pattern ${JSON.stringify(ref)}`}${res.data.routes.length ? `. Routes:\n${formatRoutes(res.data.routes)}` : ' (there are none)'}`);
+        process.exit(1);
+      }
+      report(res, () => `✓ Removed ${res.data.removed} route${res.data.removed === 1 ? '' : 's'}${res.data.routes.length ? `; still active:\n${formatRoutes(res.data.routes)}` : ''}`);
       break;
     }
 
@@ -651,6 +716,9 @@ export function formatTabs(tabs: Array<{ index: number; id: string; url: string;
 }
 
 const USAGE: Record<string, string> = {
+  block: 'btool block <url-pattern>... [--method GET]   (pattern: substring, glob with *, or /regex/)',
+  mock: 'btool mock <url-pattern> [--status 200] [--body <text> | --body-file <file>] [--content-type <type>] [--header "Name: value"]... [--method GET]',
+  unroute: 'btool unroute <id|pattern> | --all',
   upload: 'btool upload <selector|id> <file>...',
   pdf: 'btool pdf [-o <path>] [--format A4|Letter|Legal|A3|A5|Tabloid] [--landscape] [--background]',
   viewport: 'btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]',
@@ -686,6 +754,15 @@ async function send(request: DaemonRequest, timeoutMs?: number): Promise<DaemonR
   return res;
 }
 
+export function describeRoute(r: { pattern: string; action: string; method?: string; status?: number; hits?: number }): string {
+  const what = r.action === 'block' ? 'block' : `mock with ${r.status ?? 200}`;
+  return `${what} ${r.method ? `${r.method} ` : ''}${r.pattern}${r.hits ? ` (${r.hits} request${r.hits === 1 ? '' : 's'} so far)` : ''}`;
+}
+
+export function formatRoutes(routes: Array<{ id: number; pattern: string; action: string; method?: string; status?: number; hits?: number }>): string {
+  return routes.map((r) => `  [${r.id}] ${describeRoute(r)}`).join('\n');
+}
+
 export function formatDialogs(pending: PendingDialog[]): string {
   return pending.map((d) => `${d.current ? '*' : ' '} ${describeDialog(d)}${d.defaultPrompt ? ` (default ${JSON.stringify(d.defaultPrompt)})` : ''}${d.current ? '' : ' (another tab)'}`).join('\n');
 }
@@ -699,14 +776,14 @@ function report(res: { success: boolean; error?: string }, ok: () => string): vo
   }
 }
 
-export function formatNetworkEvent(ev: { method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }): string {
+export function formatNetworkEvent(ev: { method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number; route?: string }): string {
   const tag = ev.state === 'failed'
     ? `[FAILED ${ev.error ?? ''}]`.replace(' ]', ']')
     : ev.state === 'pending' || ev.status === undefined
       ? '[PENDING]'
       : `[${ev.status}]`;
   const time = ev.durationMs !== undefined && ev.state !== 'pending' ? ` (${ev.durationMs}ms)` : '';
-  return `${tag} ${ev.method} ${ev.url}${time}`;
+  return `${tag} ${ev.method} ${ev.url}${time}${ev.route ? ` [${ev.route}]` : ''}`;
 }
 
 /** For status/stop when no daemon answers; removes a stale socket so the next start is clean. */
@@ -763,6 +840,10 @@ USAGE:
   btool tabs
   btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]
   btool upload <selector|id> <file>...
+  btool block <url-pattern>... [--method <m>]
+  btool mock <url-pattern> [--status <n>] [--body <text> | --body-file <file>] [--content-type <t>]
+             [--header "Name: value"]... [--method <m>]
+  btool routes | unroute <id|pattern> | unroute --all
   btool pdf [-o <path>] [--format A4|Letter|...] [--landscape] [--background]
   btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]
   btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off

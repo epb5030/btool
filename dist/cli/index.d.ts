@@ -13,6 +13,21 @@ export declare function formatTabs(tabs: Array<{
     active: boolean;
     opener?: string;
 }>): string;
+export declare function describeRoute(r: {
+    pattern: string;
+    action: string;
+    method?: string;
+    status?: number;
+    hits?: number;
+}): string;
+export declare function formatRoutes(routes: Array<{
+    id: number;
+    pattern: string;
+    action: string;
+    method?: string;
+    status?: number;
+    hits?: number;
+}>): string;
 export declare function formatDialogs(pending: PendingDialog[]): string;
 export declare function formatNetworkEvent(ev: {
     method: string;
@@ -21,4 +36,5 @@ export declare function formatNetworkEvent(ev: {
     status?: number;
     error?: string;
     durationMs?: number;
+    route?: string;
 }): string;

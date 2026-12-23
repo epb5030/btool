@@ -145,6 +145,27 @@ export function createMcpServer(backend: Backend): McpServer {
   });
 
   register({
+    name: 'browser_route',
+    description: 'Block requests, or answer them with a made-up response, by URL pattern (a substring, a glob with *, or /regex/). Routes apply to every tab until removed or browser_stop; the newest matching route wins. Routed requests are marked in browser_get_network.',
+    shape: {
+      action: z.enum(['block', 'mock', 'list', 'remove']).describe('add a block or mock route, list them, or remove one (by id or pattern) or all'),
+      pattern: z.string().optional().describe('block/mock: URL pattern. remove: pattern or id (omit to remove all)'),
+      method: z.string().optional().describe('Only this HTTP method'),
+      status: z.number().int().min(100).max(599).optional().describe('mock: status (default 200)'),
+      body: z.string().optional().describe('mock: response body'),
+      contentType: z.string().optional().describe('mock: Content-Type (default: JSON or text, guessed from the body)'),
+      headers: z.record(z.string(), z.string()).optional().describe('mock: extra response headers')
+    },
+    request: ({ action, pattern, method, status, body, contentType, headers }) => {
+      if (action === 'list') return { action: 'route', payload: { op: 'list' } };
+      if (action === 'remove') return { action: 'route', payload: { op: 'remove', ref: pattern } };
+      if (!pattern) throw new Error(`action "${action}" needs a pattern`);
+      return { action: 'route', payload: { op: 'add', route: { action, pattern, method, status, body, contentType, headers } } };
+    },
+    result: (data) => data
+  });
+
+  register({
     name: 'browser_upload',
     description: 'Set the files of an <input type=file> (the file picker itself cannot be automated). The page gets input and change events as if the user chose them.',
     shape: {

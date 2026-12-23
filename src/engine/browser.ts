@@ -8,6 +8,7 @@ import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager, ResolvedProfile } from './profile.js';
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
 import { withDeepDom } from './dom.js';
+import { Route, RouteSpec, RouteTable, mockResponse } from './routes.js';
 import { CookieLoadFailure, StoredCookie, fromBiDiCookie, fromCdpCookie, normalizeCookie, toBiDiCookie, toCdpCookie } from './cookies.js';
 import { A11Y_SCRIPT, A11yNode, formatA11y } from './a11y.js';
 import {
@@ -292,6 +293,113 @@ export class BrowserEngine {
    */
   static acceptsDialog(kind: string): boolean {
     return kind === 'alert' || kind === 'beforeunload';
+  }
+
+  // ---- Request routes (#45) ----
+
+  private routes = new RouteTable();
+  /** BiDi: the intercept id while routes exist. */
+  private bidiIntercept: string | null = null;
+  private bidiRouting = false;
+
+  async addRoute(spec: RouteSpec): Promise<Route> {
+    if (!this.bidi && !this.cdp) throw this.notConnected();
+    const route = this.routes.add(spec);
+    try {
+      await this.syncInterception();
+    } catch (err) {
+      this.routes.remove(route.id);
+      throw err;
+    }
+    return route;
+  }
+
+  async removeRoutes(ref?: string | number): Promise<number> {
+    const removed = this.routes.remove(ref);
+    if (this.bidi || this.cdp) await this.syncInterception();
+    return removed;
+  }
+
+  listRoutes(): Route[] {
+    return this.routes.list();
+  }
+
+  /** Intercept requests only while there is a route: interception slows every request down. */
+  private async syncInterception(): Promise<void> {
+    const on = this.routes.size > 0;
+    if (this.bidi) {
+      if (on && !this.bidiIntercept) {
+        if (!this.bidiRouting) {
+          this.bidiRouting = true;
+          this.bidi.on('network.beforeRequestSent', (p) => this.onBiDiRequest(p));
+        }
+        const res = await this.bidi.send('network.addIntercept', { phases: ['beforeRequestSent'] });
+        this.bidiIntercept = res?.intercept ?? null;
+      } else if (!on && this.bidiIntercept) {
+        const intercept = this.bidiIntercept;
+        this.bidiIntercept = null;
+        await this.bidi.send('network.removeIntercept', { intercept });
+      }
+      return;
+    }
+    for (const sessionId of this.cdpSessions.values()) await this.syncCdpFetch(sessionId);
+    for (const [targetId, attached] of this.cdpAttached) {
+      if (this.cdpSessions.has(targetId)) continue;
+      const sessionId = await attached.catch(() => null);
+      if (sessionId) await this.syncCdpFetch(sessionId);
+    }
+  }
+
+  private async syncCdpFetch(sessionId: string): Promise<void> {
+    if (this.routes.size > 0) {
+      await this.cdp!.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, { sessionId });
+    } else {
+      await this.cdp!.send('Fetch.disable', {}, { sessionId }).catch(() => {});
+    }
+  }
+
+  /** Fetch.requestPaused, from any tab: block, mock or let it through. */
+  private onCdpRequestPaused(p: any, sessionId?: string): void {
+    const cdp = this.cdp;
+    if (!cdp) return;
+    const route = this.routes.match(p?.request?.url ?? '', p?.request?.method);
+    const opts = { sessionId };
+    if (!route) {
+      cdp.send('Fetch.continueRequest', { requestId: p.requestId }, opts).catch(() => {});
+      return;
+    }
+    if (p.networkId) this.capture.markRouted(p.networkId, `${route.action === 'block' ? 'blocked' : 'mocked'} by route ${route.id}`);
+    if (route.action === 'block') {
+      cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, opts).catch(() => {});
+      return;
+    }
+    const res = mockResponse(route);
+    cdp.send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: res.status, responseHeaders: res.headers, body: res.bodyBase64 }, opts).catch(() => {});
+  }
+
+  /** network.beforeRequestSent for an intercepted request: block, mock or let it through. */
+  private onBiDiRequest(p: any): void {
+    const bidi = this.bidi;
+    if (!bidi || !p?.isBlocked) return;
+    const request = p.request?.request;
+    const route = this.routes.match(p.request?.url ?? '', p.request?.method);
+    if (!route) {
+      bidi.send('network.continueRequest', { request }).catch(() => {});
+      return;
+    }
+    this.capture.markRouted(`${request}:${p.redirectCount ?? 0}`, `${route.action === 'block' ? 'blocked' : 'mocked'} by route ${route.id}`);
+    if (route.action === 'block') {
+      bidi.send('network.failRequest', { request }).catch(() => {});
+      return;
+    }
+    const res = mockResponse(route);
+    bidi.send('network.provideResponse', {
+      request,
+      statusCode: res.status,
+      reasonPhrase: res.status === 200 ? 'OK' : '',
+      headers: res.headers.map((h) => ({ name: h.name, value: { type: 'string', value: h.value } })),
+      body: { type: 'base64', value: res.bodyBase64 }
+    }).catch(() => {});
   }
 
   // ---- Viewport (#42) ----
@@ -718,6 +826,7 @@ export class BrowserEngine {
       }
       // Answer dialogs in every tab, current or not: one left open freezes its page.
       this.cdp.onAnySession('Page.javascriptDialogOpening', (p, sessionId) => this.onCdpDialog(p, sessionId));
+      this.cdp.onAnySession('Fetch.requestPaused', (p, sessionId) => this.onCdpRequestPaused(p, sessionId));
       this.cdp.onAnySession('Page.javascriptDialogClosed', (_p, sessionId) => this.onDialogClosed(this.targetOfSession(sessionId)));
 
       // Track tabs and popups (browser-level events, so they arrive whichever tab is current).
@@ -747,8 +856,9 @@ export class BrowserEngine {
     await cdp.send('Network.enable');
     // Log.entryAdded: the browser's own messages (CSP violations, failed loads, deprecations).
     await cdp.send('Log.enable');
-    // A tab opened after `viewport` gets the same size.
+    // A tab opened after `viewport` gets the same size, and the same routes.
     if (this.viewport && cdp.sessionId) await this.applyCdpViewport(cdp.sessionId);
+    if (this.routes.size > 0 && cdp.sessionId) await this.syncCdpFetch(cdp.sessionId);
   }
 
   // ---- Tabs ----
@@ -770,6 +880,7 @@ export class BrowserEngine {
         this.sessionTarget.set(sessionId, targetId);
         // Page.enable makes the browser report dialogs on this session, including one already open.
         await cdp.send('Page.enable', {}, { sessionId });
+        if (this.routes.size > 0) await this.syncCdpFetch(sessionId);
         return sessionId;
       })();
       attached.catch(() => this.cdpAttached.delete(targetId));
@@ -1968,6 +2079,9 @@ export class BrowserEngine {
     this.pending = [];
     this.viewport = undefined;
     this.originalUserAgent = undefined;
+    this.routes = new RouteTable();
+    this.bidiIntercept = null;
+    this.bidiRouting = false;
     this.frameParent.clear();
   }
 }

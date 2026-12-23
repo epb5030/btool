@@ -2,7 +2,7 @@ import { PendingDialog } from '../engine/browser.js';
 import { socketPath } from './paths.js';
 export { socketPath };
 export interface DaemonRequest {
-    action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog' | 'viewport' | 'pdf' | 'upload';
+    action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog' | 'viewport' | 'pdf' | 'upload' | 'route';
     payload?: any;
 }
 export declare function describeDialog(d: PendingDialog): string;
