@@ -56,3 +56,25 @@ describe('upload (#41)', () => {
     assert.strictEqual(calls, 0);
   });
 });
+
+describe('upload into an iframe on Zen/Firefox', () => {
+  test('when the tab context has no such element, the iframe that holds it sets the files', async () => {
+    const engine = new BrowserEngine();
+    const sent: any[] = [];
+    (engine as any).currentContextId = 'TOP';
+    (engine as any).frameParent = new Map([['F1', 'TOP'], ['F2', 'F1'], ['OTHER', 'TAB2']]);
+    (engine as any).bidi = {
+      send: async (method: string, params: any) => {
+        sent.push([method, params.context ?? params.target?.context]);
+        if (method === 'script.evaluate' && params.resultOwnership === 'root') return { type: 'success', result: { type: 'node', sharedId: `node-in-${params.target.context}` } };
+        if (method === 'script.evaluate') return { type: 'success', result: { type: 'object', value: [['files', { type: 'array', value: [] }]] } };
+        if (method === 'input.setFiles' && params.context !== 'F2') throw new Error('BiDi Error (no such element) in input.setFiles: not in this context');
+        return {};
+      }
+    };
+    await engine.upload('#f', [process.execPath]);
+    const setFiles = sent.filter(([m]) => m === 'input.setFiles').map(([, c]) => c);
+    assert.deepStrictEqual(setFiles, ['TOP', 'F1', 'F2']);
+    assert.ok(!sent.some(([, c]) => c === 'OTHER'), 'frames of other tabs are left alone');
+  });
+});

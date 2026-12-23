@@ -348,6 +348,8 @@ export declare class BrowserEngine {
             size: number;
         }>;
     }>;
+    /** BiDi: find the input again from each iframe of the current tab and set the files there. */
+    private setFilesInFrames;
     select(target: string, values: string[]): Promise<{
         selected: string[];
     }>;

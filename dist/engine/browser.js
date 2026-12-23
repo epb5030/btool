@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import { accessSync, constants as fsConstants, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, renameSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
@@ -223,9 +223,16 @@ export class BrowserEngine {
             else if (p.state === 'completed') {
                 const name = tracker.all().find((d) => d.id === p.guid)?.suggestedName ?? 'download';
                 const from = path.join(tracker.dir, p.guid);
+                // Pick the name and take it in one step: with an async rename, two downloads of the
+                // same name finishing together both chose the same free name, and one overwrote the other.
                 const to = uniquePath(tracker.dir, name);
-                fs.rename(from, to)
-                    .then(() => tracker.complete(p.guid, to), () => tracker.complete(p.guid, from));
+                try {
+                    renameSync(from, to);
+                    tracker.complete(p.guid, to);
+                }
+                catch {
+                    tracker.complete(p.guid, from);
+                }
             }
         });
         await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: tracker.dir, eventsEnabled: true }, { browserLevel: true });
@@ -1322,7 +1329,14 @@ export class BrowserEngine {
             const sharedId = res?.result?.sharedId;
             if (!sharedId)
                 throw new Error(`Could not get a reference to ${selector}`);
-            await this.bidi.send('input.setFiles', { context: this.currentContextId, element: { sharedId }, files: paths });
+            try {
+                await this.bidi.send('input.setFiles', { context: this.currentContextId, element: { sharedId }, files: paths });
+            }
+            catch (err) {
+                // An input inside an iframe belongs to the iframe's own context, not the tab's.
+                if (!/no such element/i.test(String(err?.message)) || !(await this.setFilesInFrames(find, paths)))
+                    throw err;
+            }
         }
         else if (this.cdp) {
             const res = await this.cdp.send('Runtime.evaluate', { expression: find, returnByValue: false, awaitPromise: true });
@@ -1345,6 +1359,34 @@ export class BrowserEngine {
       const el = __find(${JSON.stringify(selector)});
       return { files: Array.from(el ? el.files : []).map((f) => ({ name: f.name, size: f.size })) };
     `));
+    }
+    /** BiDi: find the input again from each iframe of the current tab and set the files there. */
+    async setFilesInFrames(find, paths) {
+        const top = this.currentContextId;
+        for (const [frame] of this.frameParent) {
+            if (this.topContext(frame) !== top)
+                continue;
+            let sharedId;
+            try {
+                const res = await this.bidi.send('script.evaluate', { expression: find, target: { context: frame }, awaitPromise: true, resultOwnership: 'root' });
+                sharedId = res?.type === 'success' ? res.result?.sharedId : undefined;
+            }
+            catch {
+                continue; // cross-origin or gone
+            }
+            if (!sharedId)
+                continue;
+            try {
+                await this.bidi.send('input.setFiles', { context: frame, element: { sharedId }, files: paths });
+                return true;
+            }
+            catch (err) {
+                if (!/no such element/i.test(String(err?.message)))
+                    throw err;
+                // in a frame nested deeper: keep looking
+            }
+        }
+        return false;
     }
     async select(target, values) {
         if (values.length === 0)

@@ -71,7 +71,7 @@ const server = http.createServer((req, res) => {
     return res.end(PAGE);
   }
   if (url === '/frame' || url === '/popup') res.setHeader('Content-Type', 'text/html');
-  if (url === '/frame') return res.end('<label>Inner <input id=inner></label>');
+  if (url === '/frame') return res.end('<label>Inner <input id=inner></label> <input type=file id=inner-file>');
   if (url === '/popup') return res.end('<title>Popup</title><p>Popup page</p>');
   if (url === '/api/data') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -247,11 +247,13 @@ if (started) {
     expect((await evalJs('fetch("/api/data").then(r => r.text())')) === '{"real":true}', 'unroute');
   });
 
-  await check('upload', async () => {
+  await check('upload, also inside an iframe', async () => {
     const file = path.join(work, 'upload.txt');
     fs.writeFileSync(file, 'upload me');
     await ok('upload', '#file', file);
     expect((await evalJs('file.files[0].name + ":" + file.files[0].size')) === 'upload.txt:9', 'upload');
+    await ok('upload', '#inner-file', file);
+    expect((await evalJs('frame.contentDocument.querySelector("#inner-file").files[0].name')) === 'upload.txt', 'upload inside an iframe');
   });
 
   await check('download', async () => {
