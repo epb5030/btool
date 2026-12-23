@@ -1,6 +1,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert';
 import { BrowserEngine, parseViewport } from '../../dist/engine/browser.js';
+import { DaemonServer } from '../../dist/daemon/server.js';
 
 describe('viewport (#42)', () => {
   test('sizes, presets, scale, reset and bad input', () => {
@@ -82,5 +83,19 @@ describe('viewport on Zen/Firefox with a stale tab', () => {
     (engine as any).currentContextId = 'GONE';
     (engine as any).tabOrder = ['GONE'];
     await assert.rejects(engine.setViewport({ width: 800, height: 600 }), /no such frame/);
+  });
+
+  test('daemon: a start whose viewport fails closes the browser it launched', async () => {
+    const server = new DaemonServer();
+    const calls: string[] = [];
+    (server as any).engine = {
+      isActive: false,
+      launch: async () => { calls.push('launch'); },
+      setViewport: async () => { calls.push('setViewport'); throw new Error('no such frame'); },
+      close: async () => { calls.push('close'); }
+    };
+    const res = await server.handle({ action: 'start', payload: { browser: 'brave', viewport: { width: 800, height: 600 } } });
+    assert.deepStrictEqual([res.success, res.error], [false, 'no such frame']);
+    assert.deepStrictEqual(calls, ['launch', 'setViewport', 'close']);
   });
 });
