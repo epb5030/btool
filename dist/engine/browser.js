@@ -156,6 +156,17 @@ export class BrowserEngine {
         firefox: ['/usr/bin/firefox', 'firefox'],
         brave: ['/usr/bin/brave-browser', '/usr/bin/brave', 'brave-browser', 'brave', '/opt/brave.com/brave/brave-browser']
     };
+    /** An explicit binary (checked), else the usual one for the browser. */
+    static binaryFor(type, override) {
+        if (!override)
+            return BrowserEngine.findBinary(type);
+        if (!BrowserEngine.BINARY_CANDIDATES[type])
+            BrowserEngine.findBinary(type); // throws: unknown browser
+        const resolved = path.isAbsolute(override) || override.includes('/') ? (isExecutable(path.resolve(override)) ? path.resolve(override) : null) : resolveOnPath(override);
+        if (!resolved)
+            throw new Error(`The browser binary ${override} (from --binary or BTOOL_BINARY) is not an executable file`);
+        return resolved;
+    }
     static findBinary(type) {
         const candidates = BrowserEngine.BINARY_CANDIDATES[type];
         if (!candidates) {
@@ -611,7 +622,7 @@ export class BrowserEngine {
     }
     async doLaunch(options) {
         const { browser, headless = false, profile, port = 0 } = options;
-        const binary = BrowserEngine.findBinary(browser);
+        const binary = BrowserEngine.binaryFor(browser, options.binary === undefined ? process.env.BTOOL_BINARY : options.binary ?? undefined);
         // A fixed port that something already listens on would connect us to the wrong browser.
         if (port !== 0 && (await BrowserEngine.isPortOpen(port))) {
             throw new Error(`Port ${port} is already in use (another browser or btool session?). Choose another --port, or omit it to pick a free one.`);

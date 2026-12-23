@@ -158,9 +158,10 @@ export class DaemonServer {
         try {
             switch (req.action) {
                 case 'start': {
-                    const { browser = 'zen', headless = true, profile, port, restart = false, viewport, downloadDir } = req.payload || {};
+                    const { browser = 'zen', headless = true, profile, port, restart = false, viewport, downloadDir, binary } = req.payload || {};
                     const restarted = restart && this.engine.isActive;
-                    await this.engine.launch({ browser, headless, profile, port, restart, downloadDir });
+                    // The client's choice only: this daemon's own environment may date from an earlier start.
+                    await this.engine.launch({ browser, headless, profile, port, restart, downloadDir, binary: binary || null });
                     if (viewport)
                         await this.engine.setViewport(viewport);
                     const actualPort = this.engine.debugPort;

@@ -14,7 +14,7 @@ function daemonLog(msg) {
 }
 /** The flags that take a value, per command (only these are parsed as flags there). */
 const VALUE_FLAGS = {
-    start: ['--browser', '--profile', '--port', '--viewport', '--downloads'],
+    start: ['--browser', '--profile', '--port', '--viewport', '--downloads', '--binary'],
     viewport: ['--scale'],
     pdf: ['-o', '--output', '--format'],
     block: ['--method'],
@@ -64,6 +64,8 @@ export async function handleCLI(args) {
             let restart = false;
             let viewport;
             let downloadDir;
+            // Sent with the request: a daemon that was already running has an older environment.
+            let binary = process.env.BTOOL_BINARY || undefined;
             for (let i = 1; i < args.length; i++) {
                 if (args[i] === '--browser' && args[i + 1]) {
                     browser = args[++i];
@@ -87,6 +89,11 @@ export async function handleCLI(args) {
                 else if (args[i] === '--restart') {
                     restart = true;
                 }
+                else if (args[i] === '--binary' && args[i + 1]) {
+                    binary = args[++i];
+                    if (binary.includes('/'))
+                        binary = path.resolve(binary);
+                }
                 else if (args[i] === '--downloads' && args[i + 1]) {
                     downloadDir = path.resolve(args[++i]);
                 }
@@ -109,7 +116,7 @@ export async function handleCLI(args) {
             }
             const res = await send({
                 action: 'start',
-                payload: { browser, headless, profile, port, restart, viewport, downloadDir }
+                payload: { browser, headless, profile, port, restart, viewport, downloadDir, binary }
             });
             if (res.success) {
                 console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless}, debugging port: ${res.data?.port})`);
@@ -797,7 +804,7 @@ const USAGE = {
     upload: 'btool upload <selector|id> <file>...',
     pdf: 'btool pdf [-o <path>] [--format A4|Letter|Legal|A3|A5|Tabloid] [--landscape] [--background]',
     viewport: 'btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]',
-    start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--downloads <dir>] [--restart]',
+    start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--downloads <dir>] [--binary <path>] [--restart]',
     dialog: 'btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]',
     tab: 'btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off',
     click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',
@@ -895,7 +902,7 @@ Targeting Zen Browser, Firefox, and Brave with CLI Execution
 
 USAGE:
   btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>]
-              [--viewport WxH|mobile|tablet|desktop] [--restart]
+              [--viewport WxH|mobile|tablet|desktop] [--downloads <dir>] [--binary <path>] [--restart]
   btool navigate <url>
   btool snapshot [--a11y] [--json]
   btool elements
@@ -920,7 +927,7 @@ USAGE:
   btool select <selector|id> <value|label>...
   btool scroll <selector|id> | top | bottom | <deltaX> <deltaY>
   btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id>
-             | --network-idle [ms]   [--timeout <ms>]
+             | --network-idle [ms] | --download   [--timeout <ms>]
   btool fill <selector|id> <value>
   btool eval <expression>
   btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>
@@ -935,6 +942,9 @@ MCP:
 
 ENVIRONMENT:
   BTOOL_SWEEP_DIRS   Extra directories (separated like PATH) to clean of stale btool-* dirs on start
+  BTOOL_BINARY       Browser executable to launch, e.g. Firefox for zen or Chromium for brave
+                     (same as start --binary)
+  BTOOL_DOWNLOADS    Default download folder (default ~/Downloads/btool; start --downloads)
   BTOOL_SOCKET       Daemon socket (default ~/.btool.sock; created 0600)
   BTOOL_LOG          Daemon log file (default $XDG_STATE_HOME/btool/daemon.log, else
                      ~/.local/state/btool/daemon.log)

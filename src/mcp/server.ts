@@ -67,7 +67,12 @@ export function createMcpServer(backend: Backend): McpServer {
     },
     request: ({ browser, headless, profile, port, restart, downloadDir }) => ({
       action: 'start',
-      payload: { browser, headless, profile, port, restart, downloadDir: downloadDir === undefined ? undefined : path.resolve(downloadDir) }
+      payload: {
+        browser, headless, profile, port, restart,
+        downloadDir: downloadDir === undefined ? undefined : path.resolve(downloadDir),
+        // This MCP server's environment, not the daemon's (which may be older).
+        binary: process.env.BTOOL_BINARY || undefined
+      }
     }),
     result: (data, { browser }) => ({
       browser,

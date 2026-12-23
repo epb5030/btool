@@ -233,6 +233,13 @@ export interface LaunchOptions {
   restart?: boolean;
   /** Where downloads are saved (#44). Default: defaultDownloadDir(), which survives stop. */
   downloadDir?: string;
+  /**
+   * The browser executable, instead of looking for the usual one (#39): e.g. Firefox for
+   * `zen`, or Chromium/Chrome for `brave`. Omitted: the BTOOL_BINARY environment variable.
+   * null: the usual binary (the daemon passes the client's choice, never its own environment,
+   * which may be from an earlier start).
+   */
+  binary?: string | null;
 }
 
 /** Thrown when launch() is called while a browser is already running (or starting). */
@@ -264,6 +271,15 @@ export class BrowserEngine {
     firefox: ['/usr/bin/firefox', 'firefox'],
     brave: ['/usr/bin/brave-browser', '/usr/bin/brave', 'brave-browser', 'brave', '/opt/brave.com/brave/brave-browser']
   };
+
+  /** An explicit binary (checked), else the usual one for the browser. */
+  static binaryFor(type: BrowserType, override?: string): string {
+    if (!override) return BrowserEngine.findBinary(type);
+    if (!BrowserEngine.BINARY_CANDIDATES[type]) BrowserEngine.findBinary(type); // throws: unknown browser
+    const resolved = path.isAbsolute(override) || override.includes('/') ? (isExecutable(path.resolve(override)) ? path.resolve(override) : null) : resolveOnPath(override);
+    if (!resolved) throw new Error(`The browser binary ${override} (from --binary or BTOOL_BINARY) is not an executable file`);
+    return resolved;
+  }
 
   static findBinary(type: BrowserType): string {
     const candidates = BrowserEngine.BINARY_CANDIDATES[type];
@@ -729,7 +745,7 @@ export class BrowserEngine {
 
   private async doLaunch(options: LaunchOptions): Promise<void> {
     const { browser, headless = false, profile, port = 0 } = options;
-    const binary = BrowserEngine.findBinary(browser);
+    const binary = BrowserEngine.binaryFor(browser, options.binary === undefined ? process.env.BTOOL_BINARY : options.binary ?? undefined);
     // A fixed port that something already listens on would connect us to the wrong browser.
     if (port !== 0 && (await BrowserEngine.isPortOpen(port))) {
       throw new Error(`Port ${port} is already in use (another browser or btool session?). Choose another --port, or omit it to pick a free one.`);

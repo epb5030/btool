@@ -144,3 +144,12 @@ describe('daemon request handling', () => {
     assert.strictEqual(res.data.exitCode, 124);
   });
 });
+
+describe('browser binary override (#39)', () => {
+  test('an explicit binary must be executable; none means the usual lookup', async () => {
+    const { BrowserEngine } = await import('../../dist/engine/browser.js');
+    assert.strictEqual(BrowserEngine.binaryFor('brave', process.execPath), process.execPath);
+    assert.throws(() => BrowserEngine.binaryFor('brave', '/no/such/browser'), /\/no\/such\/browser \(from --binary or BTOOL_BINARY\) is not an executable/);
+    assert.throws(() => BrowserEngine.binaryFor('opera' as any, process.execPath), /Unknown browser 'opera'/);
+  });
+});

@@ -113,6 +113,13 @@ export interface LaunchOptions {
     restart?: boolean;
     /** Where downloads are saved (#44). Default: defaultDownloadDir(), which survives stop. */
     downloadDir?: string;
+    /**
+     * The browser executable, instead of looking for the usual one (#39): e.g. Firefox for
+     * `zen`, or Chromium/Chrome for `brave`. Omitted: the BTOOL_BINARY environment variable.
+     * null: the usual binary (the daemon passes the client's choice, never its own environment,
+     * which may be from an earlier start).
+     */
+    binary?: string | null;
 }
 /** Thrown when launch() is called while a browser is already running (or starting). */
 export declare class BrowserAlreadyRunningError extends Error {
@@ -132,6 +139,8 @@ export declare class BrowserEngine {
     /** Console messages, uncaught exceptions and network requests of the current session. */
     readonly capture: Capture;
     static readonly BINARY_CANDIDATES: Record<BrowserType, string[]>;
+    /** An explicit binary (checked), else the usual one for the browser. */
+    static binaryFor(type: BrowserType, override?: string): string;
     static findBinary(type: BrowserType): string;
     private launching;
     private closing;
