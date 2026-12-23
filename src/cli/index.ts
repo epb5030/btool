@@ -70,7 +70,8 @@ export async function handleCLI(args: string[]): Promise<void> {
       let port: number | undefined; // default: the browser picks a free port
       let restart = false;
       let viewport: Viewport | undefined;
-      let downloadDir: string | undefined;
+      // Like BTOOL_BINARY: the client's environment, not that of a daemon from an earlier start.
+      let downloadDir: string | undefined = process.env.BTOOL_DOWNLOADS ? path.resolve(process.env.BTOOL_DOWNLOADS) : undefined;
       // Sent with the request: a daemon that was already running has an older environment.
       let binary: string | undefined = process.env.BTOOL_BINARY || undefined;
 
