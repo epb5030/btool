@@ -54,6 +54,43 @@ describe('ShellRunner', () => {
     assert.strictEqual(res.signal, 'SIGTERM');
   });
 
+  test('a background process the command started does not hold exec open', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'btool-bg-'));
+    const pidFile = path.join(dir, 'pid');
+    try {
+      const start = Date.now();
+      const res = await ShellRunner.run(`sleep 30 & echo $! > ${pidFile}; echo started; echo oops >&2`);
+      assert.ok(Date.now() - start < 3000, `took ${Date.now() - start}ms`);
+      assert.strictEqual(res.stdout, 'started');
+      assert.strictEqual(res.stderr, 'oops');
+      assert.strictEqual(res.exitCode, 0);
+      // It keeps running, as it would after a terminal command.
+      const pid = Number((await fs.readFile(pidFile, 'utf8')).trim());
+      assert.doesNotThrow(() => process.kill(pid, 0));
+      process.kill(pid, 'SIGKILL');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a background process that writes after exec returns is not killed by a closed pipe', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'btool-bg-'));
+    const alive = path.join(dir, 'alive');
+    try {
+      const res = await ShellRunner.run(`(sleep 0.5; echo late; echo late >&2; touch ${alive}) & echo started`);
+      assert.strictEqual(res.stdout, 'started');
+      await new Promise((r) => setTimeout(r, 1500));
+      await fs.stat(alive); // throws if the write killed it (SIGPIPE)
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('output written just before the shell exits is still collected', async () => {
+    const res = await ShellRunner.run('seq 1 20000');
+    assert.strictEqual(res.stdout.split('\n').length, 20000);
+  });
+
   test('output past maxBuffer is truncated, not an error', async () => {
     const res = await ShellRunner.run('head -c 5000 /dev/zero | tr "\\\\0" a', { maxBuffer: 100 });
     assert.strictEqual(res.exitCode, 0);
@@ -68,6 +105,15 @@ describe('daemon request handling', () => {
     (server as any).engine = engine;
     return (req: any) => server.handle(req);
   }
+
+  test('screenshot: no file when returned inline without a path; otherwise saved (#38)', async () => {
+    const calls: any[] = [];
+    const handle = serverWithEngine({ captureScreenshot: async (...a: any[]) => { calls.push(a); return { base64: 'AA==', width: 1, height: 1 }; } });
+    await handle({ action: 'screenshot', payload: { includeData: true } });
+    await handle({ action: 'screenshot', payload: { includeData: true, path: '/x/a.png' } });
+    await handle({ action: 'screenshot', payload: {} });
+    assert.deepStrictEqual(calls.map(([p, o]) => [p, o.save]), [[undefined, false], ['/x/a.png', true], [undefined, true]]);
+  });
 
   test('click passes waitForMs through to the engine', async () => {
     const calls: any[] = [];

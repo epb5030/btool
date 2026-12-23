@@ -29,6 +29,10 @@ export class CDPClient {
   private messageId = 1;
   private pendingRequests = new Map<number, PendingRequest>();
   private eventHandlers = new Map<string, ((params: any) => void)[]>();
+  /** Called when the connection closes on its own (not through close()). */
+  public onClose?: () => void;
+  /** Handlers that get an event from every session, with its sessionId (see onAnySession). */
+  private anySessionHandlers = new Map<string, ((params: any, sessionId?: string) => void)[]>();
   public sessionId: string | null = null;
 
   constructor(private wsUrl: string, private defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {}
@@ -91,6 +95,13 @@ export class CDPClient {
               pending.resolve(data.result);
             }
           } else if (data.method) {
+            for (const fn of this.anySessionHandlers.get(data.method) ?? []) {
+              try {
+                fn(data.params, data.sessionId);
+              } catch (e) {
+                console.error(`CDP event handler for ${data.method} failed:`, e);
+              }
+            }
             // Only deliver events for the attached page (or browser-level events).
             if (data.sessionId && this.sessionId && data.sessionId !== this.sessionId) return;
             const listeners = this.eventHandlers.get(data.method);
@@ -106,9 +117,15 @@ export class CDPClient {
           }
         };
 
-        this.ws.onclose = () => {
+        const ws = this.ws;
+        ws.onclose = () => {
+          // close() clears this.ws first, so a match means the other end went away.
+          const unexpected = this.ws === ws;
           this.rejectAll(new Error('CDP WebSocket closed'));
-          this.ws = null;
+          if (unexpected) {
+            this.ws = null;
+            this.onClose?.();
+          }
         };
       } catch (err) {
         clearTimeout(timer);
@@ -154,7 +171,7 @@ export class CDPClient {
   async send(
     method: string,
     params: Record<string, any> = {},
-    options: { timeoutMs?: number; browserLevel?: boolean } = {}
+    options: { timeoutMs?: number; browserLevel?: boolean; sessionId?: string } = {}
   ): Promise<any> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       throw new Error('CDP WebSocket is not open');
@@ -162,7 +179,8 @@ export class CDPClient {
 
     const id = this.messageId++;
     const payload: CDPMessage & { params: any } = { id, method, params };
-    if (this.sessionId && !options.browserLevel) payload.sessionId = this.sessionId;
+    const sessionId = options.sessionId ?? this.sessionId;
+    if (sessionId && !options.browserLevel) payload.sessionId = sessionId;
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
 
     return new Promise((resolve, reject) => {
@@ -181,6 +199,16 @@ export class CDPClient {
     const handlers = this.eventHandlers.get(event) || [];
     handlers.push(callback);
     this.eventHandlers.set(event, handlers);
+  }
+
+  /**
+   * Like on(), but for events from every attached session, not only the current one, with the
+   * session they came from (e.g. a dialog in a background tab, which must still be answered).
+   */
+  onAnySession(event: string, callback: (params: any, sessionId?: string) => void): void {
+    const handlers = this.anySessionHandlers.get(event) || [];
+    handlers.push(callback);
+    this.anySessionHandlers.set(event, handlers);
   }
 
   off(event: string, callback: (params: any) => void): void {

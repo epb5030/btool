@@ -2,12 +2,12 @@ import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
 import { Capture } from './capture.js';
 import { withDeepDom } from './dom.js';
+import { fromBiDiCookie, fromCdpCookie, normalizeCookie, toBiDiCookie, toCdpCookie } from './cookies.js';
 import { A11Y_SCRIPT, formatA11y } from './a11y.js';
 import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
 function deserializeBiDiValue(remoteValue) {
@@ -132,6 +132,62 @@ export class BrowserEngine {
         throw new Error(`Could not find a ${type} executable. Looked for: ${candidates.join(', ')}`);
     }
     launching = false;
+    closing = false;
+    lost = null;
+    /** Called when the browser goes away on its own after startup (closed, crashed or killed). */
+    onBrowserLost;
+    /** Why the last session ended on its own, until the next start. */
+    get lostReason() {
+        return this.lost;
+    }
+    /**
+     * Whether a page's dialog is accepted (else dismissed). One left open blocks the page's
+     * scripts, so every later command hung until it timed out (#34). An alert has only OK, and
+     * accepting beforeunload lets navigate and tab close go ahead; confirm and prompt are
+     * dismissed, the safe answer, as if the user pressed Cancel.
+     */
+    static acceptsDialog(kind) {
+        return kind === 'alert' || kind === 'beforeunload';
+    }
+    onBiDiPrompt(p) {
+        // The session's prompt handler may already have answered it (handler accept/dismiss).
+        if (p?.handler === 'accept' || p?.handler === 'dismiss') {
+            this.capture.onDialog(p.type, p.message, `${p.handler}ed by the browser`);
+            return;
+        }
+        const accept = BrowserEngine.acceptsDialog(p?.type);
+        this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed');
+        this.bidi?.send('browsingContext.handleUserPrompt', { context: p?.context, accept }).catch(() => { });
+    }
+    onCdpDialog(p, sessionId) {
+        const accept = BrowserEngine.acceptsDialog(p?.type);
+        this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed', p?.url);
+        // Answer in the tab that opened it, which may not be the current one.
+        this.cdp?.send('Page.handleJavaScriptDialog', { accept }, { sessionId }).catch(() => { });
+    }
+    notConnected() {
+        return new Error(this.lost
+            ? `No active browser connection: ${this.lost}. Start it again with btool start (MCP: browser_start).`
+            : 'No active browser connection');
+    }
+    /**
+     * After startup, nothing else notices the browser exiting or its debugging connection
+     * dropping. Without this the session kept looking active: every command failed, start
+     * refused, and the temp profile stayed in /tmp until stop.
+     */
+    watchBrowser(child, browser) {
+        const gone = (why) => {
+            if (this.closing || this.launching || this.process !== child)
+                return;
+            this.lost = `${browser} ${why}`;
+            this.onBrowserLost?.(this.lost);
+            this.close().catch(() => { });
+        };
+        child.once('exit', (code, signal) => gone(`exited (${signal ? `signal ${signal}` : `exit code ${code}`})`));
+        const client = this.bidi ?? this.cdp;
+        if (client)
+            client.onClose = () => gone('closed its debugging connection');
+    }
     /** True while a browser is running or being started. */
     get isActive() {
         return this.launching || this.process !== null || this.bidi !== null || this.cdp !== null;
@@ -144,6 +200,7 @@ export class BrowserEngine {
             await this.close();
         }
         this.launching = true;
+        this.lost = null;
         this.capture.reset();
         try {
             await this.doLaunch(options);
@@ -233,6 +290,7 @@ export class BrowserEngine {
         finally {
             startupWatch.stop?.();
         }
+        this.watchBrowser(child, browser);
     }
     /**
      * The WebSocket URL a browser prints on stderr once its remote agent listens:
@@ -288,8 +346,8 @@ export class BrowserEngine {
             if (this.tabOrder.length > 0) {
                 this.currentContextId = this.tabOrder[0];
             }
-            // Track tabs and popups as they open and close.
-            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed']) {
+            // Track tabs and popups as they open and close; answer dialogs.
+            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed', 'browsingContext.userPromptOpened']) {
                 try {
                     await this.bidi.send('session.subscribe', { events: [event] });
                 }
@@ -305,6 +363,7 @@ export class BrowserEngine {
                 }
                 this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
             });
+            this.bidi.on('browsingContext.userPromptOpened', (p) => this.onBiDiPrompt(p));
             this.bidi.on('browsingContext.contextDestroyed', (p) => {
                 if (p?.parent) {
                     this.frameParent.delete(p.context);
@@ -334,12 +393,20 @@ export class BrowserEngine {
             for (const event of Capture.CDP_EVENTS) {
                 this.cdp.on(event, (params) => this.capture.onCDP(event, params));
             }
+            // Answer dialogs in every tab, current or not: one left open freezes its page.
+            this.cdp.onAnySession('Page.javascriptDialogOpening', (p, sessionId) => this.onCdpDialog(p, sessionId));
             // Track tabs and popups (browser-level events, so they arrive whichever tab is current).
             const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
             this.tabOrder = targetInfos.filter((t) => t.type === 'page').map((t) => t.targetId);
             this.cdp.on('Target.targetCreated', (p) => {
-                if (p?.targetInfo?.type === 'page')
-                    this.onTabOpened(p.targetInfo.targetId, p.targetInfo.openerId ?? null);
+                if (p?.targetInfo?.type !== 'page')
+                    return;
+                const id = p.targetInfo.targetId;
+                // Attach at once, so a dialog in a tab btool never switched to is still answered;
+                // otherwise that tab stays frozen and switching to it hangs.
+                if (!this.cdpSessions.has(id))
+                    this.cdpSessionFor(id).catch(() => { });
+                this.onTabOpened(id, p.targetInfo.openerId ?? null);
             });
             this.cdp.on('Target.targetDestroyed', (p) => this.onTabClosed(p?.targetId));
             await this.cdp.send('Target.setDiscoverTargets', { discover: true }, { browserLevel: true });
@@ -362,6 +429,24 @@ export class BrowserEngine {
     tabOrder = [];
     /** CDP sessions already attached and enabled, by target id. */
     cdpSessions = new Map();
+    /** CDP sessions attached with only Page enabled (enough to hear dialogs), by target id. */
+    cdpAttached = new Map();
+    /** One attach per tab, even when a new tab is followed while it is still being attached. */
+    cdpSessionFor(targetId) {
+        let attached = this.cdpAttached.get(targetId);
+        if (!attached) {
+            const cdp = this.cdp;
+            attached = (async () => {
+                const sessionId = await cdp.attachToTarget(targetId);
+                // Page.enable makes the browser report dialogs on this session, including one already open.
+                await cdp.send('Page.enable', {}, { sessionId });
+                return sessionId;
+            })();
+            attached.catch(() => this.cdpAttached.delete(targetId));
+            this.cdpAttached.set(targetId, attached);
+        }
+        return attached;
+    }
     /** BiDi iframe context -> parent context. */
     frameParent = new Map();
     /** The tab (top-level context) a BiDi context belongs to. */
@@ -390,6 +475,7 @@ export class BrowserEngine {
             return;
         this.tabOrder = this.tabOrder.filter((t) => t !== id);
         this.cdpSessions.delete(id);
+        this.cdpAttached.delete(id);
         // If the current tab went away (a popup closed itself), carry on in the last one left.
         if (id === this.currentTabId && this.tabOrder.length > 0) {
             this.switchTab(this.tabOrder[this.tabOrder.length - 1]).catch(() => { });
@@ -424,7 +510,7 @@ export class BrowserEngine {
                 return { index: i + 1, id, url: t.url, title: t.title, active: id === this.cdp.targetId, ...(t.openerId ? { opener: t.openerId } : {}) };
             });
         }
-        throw new Error('No active browser connection');
+        throw this.notConnected();
     }
     /** Sort ids by when btool saw them open; ones it missed go last. */
     ordered(ids) {
@@ -467,7 +553,7 @@ export class BrowserEngine {
             if (this.cdp.targetId !== tab.id) {
                 let session = this.cdpSessions.get(tab.id);
                 if (!session) {
-                    session = await this.cdp.attachToTarget(tab.id);
+                    session = await this.cdpSessionFor(tab.id);
                     this.cdp.useSession(tab.id, session);
                     await this.enableCdpSession();
                     this.cdpSessions.set(tab.id, session);
@@ -486,7 +572,7 @@ export class BrowserEngine {
             }
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
         return (await this.listTabs()).find((t) => t.id === tab.id) ?? { ...tab, active: true };
     }
@@ -502,7 +588,7 @@ export class BrowserEngine {
             id = res.targetId;
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
         if (!this.tabOrder.includes(id))
             this.tabOrder.push(id);
@@ -529,6 +615,7 @@ export class BrowserEngine {
             await this.cdp.send('Target.closeTarget', { targetId: tab.id }, { browserLevel: true });
         this.tabOrder = this.tabOrder.filter((t) => t !== tab.id);
         this.cdpSessions.delete(tab.id);
+        this.cdpAttached.delete(tab.id);
         const current = (await this.listTabs()).find((t) => t.active);
         return { closed: tab.id, current };
     }
@@ -585,7 +672,7 @@ export class BrowserEngine {
             await this.navigateCdp(this.cdp, formattedUrl);
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
     }
     /**
@@ -654,7 +741,7 @@ export class BrowserEngine {
             return result?.result?.value;
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
     }
     /**
@@ -911,13 +998,13 @@ export class BrowserEngine {
     }
     async dispatchCdp(calls) {
         if (!this.cdp)
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         for (const c of calls)
             await this.cdp.send(c.method, c.params);
     }
     async performBiDi(actions) {
         if (!this.bidi || !this.currentContextId)
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         await this.bidi.send('input.performActions', { context: this.currentContextId, actions });
     }
     async waitForSelector(selector, timeoutMs = 30000) {
@@ -948,7 +1035,7 @@ export class BrowserEngine {
             let met = false;
             if (kind === 'networkIdleMs') {
                 if (!this.isActive)
-                    throw new Error('No active browser connection');
+                    throw this.notConnected();
                 // Only the current tab's requests: a background tab that keeps polling isn't this page.
                 const inFlight = this.bidi
                     ? this.capture.inFlight((ctx) => ctx === undefined || this.topContext(ctx) === this.currentContextId)
@@ -1268,65 +1355,123 @@ export class BrowserEngine {
             base64Data = result?.data;
         }
         else {
-            throw new Error('No active browser connection');
+            throw this.notConnected();
         }
         if (!base64Data) {
             throw new Error('Failed to retrieve screenshot data from browser');
         }
         const bytes = Buffer.from(base64Data, 'base64');
-        const targetPath = outputPath ? path.resolve(outputPath) : path.join(os.tmpdir(), `btool-screenshot-${Date.now()}.png`);
+        // No path and no file wanted (MCP shows the image inline): write nothing (#38).
+        if (!outputPath && options.save === false)
+            return { base64: base64Data, ...pngSize(bytes) };
+        // No path: into this session's own temp dir, removed on stop (and by the sweep after a
+        // crash), instead of a new btool-screenshot-*.png in /tmp each time that nothing removed.
+        const temporary = !outputPath;
+        const targetPath = outputPath ? path.resolve(outputPath) : path.join(await this.shotsDir(), `screenshot-${Date.now()}.png`);
         await fs.writeFile(targetPath, bytes);
+        if (temporary)
+            return { path: targetPath, temporary, base64: base64Data, ...pngSize(bytes) };
         return { path: targetPath, base64: base64Data, ...pngSize(bytes) };
     }
+    /** Every cookie in the browser, in btool's own format (see cookies.ts). */
     async getCookies() {
         if (this.bidi) {
             try {
                 const res = await this.bidi.send('storage.getCookies', {});
-                return deserializeBiDiValue(res?.cookies || []);
+                return (res?.cookies || []).map(fromBiDiCookie);
             }
             catch {
+                // A build without storage.getCookies: only the current page's script-visible cookies.
                 const raw = await this.evaluate('document.cookie');
                 return String(raw || '').split(';').map((c) => c.trim()).filter(Boolean).map((c) => {
                     const [name, ...rest] = c.split('=');
-                    return { name, value: rest.join('=') };
+                    return normalizeCookie({ name, value: rest.join('=') });
                 });
             }
         }
         else if (this.cdp) {
-            const res = await this.cdp.send('Network.getCookies');
-            return res?.cookies || [];
+            // Network.getCookies only returns the current page's cookies (#36); these are browser-wide.
+            let res;
+            try {
+                res = await this.cdp.send('Storage.getCookies', {}, { browserLevel: true });
+            }
+            catch {
+                res = await this.cdp.send('Network.getAllCookies');
+            }
+            return (res?.cookies || []).map(fromCdpCookie);
         }
-        return [];
+        throw this.notConnected();
     }
+    /** Written 0600: the file can hold login sessions. */
     async saveCookies(filePath) {
         const cookies = await this.getCookies();
         const absPath = path.resolve(filePath);
-        await fs.writeFile(absPath, JSON.stringify(cookies, null, 2));
-        return absPath;
+        // Made private before anything is written: open's mode only applies to a new file.
+        const file = await fs.open(absPath, 'w', 0o600);
+        try {
+            await file.chmod(0o600);
+            await file.writeFile(JSON.stringify(cookies, null, 2) + '\n');
+        }
+        finally {
+            await file.close();
+        }
+        return { path: absPath, count: cookies.length };
     }
+    /**
+     * Load a file saved by either browser (or an older btool). Each cookie that can't be set is
+     * reported rather than skipped or half-set through document.cookie (#37).
+     */
     async loadCookies(filePath) {
+        if (!this.bidi && !this.cdp)
+            throw this.notConnected();
         const absPath = path.resolve(filePath);
         const data = JSON.parse(await fs.readFile(absPath, 'utf-8'));
         if (!Array.isArray(data))
             throw new Error('Cookies file must contain an array of cookies');
-        let loaded = 0;
-        for (const c of data) {
-            if (this.bidi && c.name && c.value) {
-                try {
-                    await this.bidi.send('storage.setCookie', { cookie: c });
-                    loaded++;
-                }
-                catch {
-                    await this.evaluate(`document.cookie = ${JSON.stringify(`${c.name}=${c.value}; path=${c.path || '/'}`)}`);
-                    loaded++;
-                }
+        // A cookie saved without a domain (document.cookie fallback) goes to the current page.
+        let pageUrl;
+        if (data.some((c) => !c?.domain)) {
+            try {
+                pageUrl = String(await this.evaluate('location.href'));
             }
-            else if (this.cdp && c.name && c.value) {
-                await this.cdp.send('Network.setCookie', c);
-                loaded++;
+            catch {
+                // no page to take it from: those cookies fail below
             }
         }
-        return loaded;
+        let pageHost;
+        try {
+            pageHost = pageUrl ? new URL(pageUrl).hostname || undefined : undefined;
+        }
+        catch {
+            pageHost = undefined;
+        }
+        let loaded = 0;
+        const failed = [];
+        for (const raw of data) {
+            let cookie;
+            try {
+                cookie = normalizeCookie(raw);
+                if (this.bidi) {
+                    await this.bidi.send('storage.setCookie', { cookie: toBiDiCookie(cookie, pageHost) });
+                }
+                else {
+                    if (!cookie.domain && !pageHost)
+                        throw new Error('no domain, and the current page has none to use');
+                    const res = await this.cdp.send('Network.setCookie', toCdpCookie(cookie, pageUrl));
+                    if (res?.success === false)
+                        throw new Error('the browser refused it');
+                }
+                loaded++;
+            }
+            catch (err) {
+                const failure = { name: cookie?.name ?? String(raw?.name ?? '?'), error: String(err?.message ?? err).split('\n')[0] };
+                const domain = cookie?.domain ?? raw?.domain;
+                if (domain)
+                    failure.domain = domain;
+                failed.push(failure);
+            }
+        }
+        return { loaded, failed };
     }
     getLogs(clear = false, errorsOnly = false) {
         return this.capture.getLogs(clear, errorsOnly);
@@ -1368,6 +1513,21 @@ export class BrowserEngine {
         }
     }
     async close() {
+        this.closing = true;
+        try {
+            await this.closeNow();
+        }
+        finally {
+            this.closing = false;
+        }
+    }
+    shots = null;
+    /** Cached as a promise, so screenshots taken at the same time share one dir. */
+    shotsDir() {
+        this.shots ??= ProfileManager.createOwnedTempDir('btool-shots-');
+        return this.shots;
+    }
+    async closeNow() {
         if (this.bidi) {
             this.bidi.close();
             this.bidi = null;
@@ -1389,11 +1549,18 @@ export class BrowserEngine {
             }
             this.resolvedProfile = null;
         }
+        if (this.shots) {
+            const dir = await this.shots.catch(() => null);
+            this.shots = null;
+            if (dir)
+                await fs.rm(dir, { recursive: true, force: true }).catch(() => { });
+        }
         this.currentContextId = null;
         this.activeBrowser = null;
         this.debugPort = null;
         this.tabOrder = [];
         this.cdpSessions.clear();
+        this.cdpAttached.clear();
         this.frameParent.clear();
     }
 }

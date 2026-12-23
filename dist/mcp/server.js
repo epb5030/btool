@@ -68,9 +68,9 @@ export function createMcpServer(backend) {
     });
     register({
         name: 'browser_screenshot',
-        description: 'Capture a PNG screenshot (viewport, whole page, or one element), save it to a file, and return it as an image',
+        description: 'Capture a PNG screenshot (viewport, whole page, or one element) and return it as an image; with path, also save it to that file',
         shape: {
-            path: z.string().optional().describe('Target output path for the PNG file (default: a temp file)'),
+            path: z.string().optional().describe('Save the PNG to this file. Default: no file when inline, else a temp file removed by browser_stop'),
             fullPage: z.boolean().optional().default(false).describe('Capture the whole scrollable page instead of the viewport'),
             selector: z.string().optional().describe('Capture only this element: CSS selector or numeric ID from browser_elements'),
             inline: z.boolean().optional().default(true).describe('Return the image itself; false returns only the saved path (saves tokens)')
@@ -82,7 +82,10 @@ export function createMcpServer(backend) {
         }),
         result: (data, { inline }) => {
             const { base64, ...info } = data || {};
-            const text = json({ action: 'browser_screenshot', success: true, ...info, message: `Screenshot saved to ${info.path}` });
+            const message = info.path
+                ? `Screenshot saved to ${info.path}${info.temporary ? ' (temporary: removed by browser_stop; pass path to keep it)' : ''}`
+                : 'Screenshot captured (no file saved; pass path to keep one)';
+            const text = json({ action: 'browser_screenshot', success: true, ...info, message });
             return inline && base64 ? [{ type: 'image', data: base64, mimeType: 'image/png' }, text] : [text];
         }
     });
@@ -202,7 +205,7 @@ export function createMcpServer(backend) {
     });
     register({
         name: 'system_exec',
-        description: 'Execute a CLI / shell command',
+        description: 'Execute a CLI / shell command. Returns when the shell exits; a background process it starts (cmd &) keeps running, and only output written before the exit is returned.',
         shape: {
             command: z.string().describe('Shell command to execute'),
             cwd: z.string().optional().describe('Working directory for the command (defaults to the MCP server\'s working directory)'),
@@ -261,14 +264,14 @@ export function createMcpServer(backend) {
         description: 'Save the session\'s cookies to a JSON file (they may include login sessions: keep the file private)',
         shape: { path: z.string().describe('File to write, e.g. cookies.json') },
         request: ({ path: file }) => ({ action: 'cookies-save', payload: { path: path.resolve(file) } }),
-        result: (data) => ({ path: data?.path, message: `Cookies saved to ${data?.path}` })
+        result: (data) => ({ path: data?.path, count: data?.count, message: `Saved ${data?.count} cookies to ${data?.path}` })
     });
     register({
         name: 'browser_cookies_load',
-        description: 'Load cookies from a JSON file written by browser_cookies_save (or `btool cookies save`)',
+        description: 'Load cookies from a JSON file written by browser_cookies_save (or `btool cookies save`), from either browser. Cookies that could not be set are listed in failed',
         shape: { path: z.string().describe('File to read') },
         request: ({ path: file }) => ({ action: 'cookies-load', payload: { path: path.resolve(file) } }),
-        result: (data) => ({ loaded: data?.loaded, message: `Loaded ${data?.loaded} cookies` })
+        result: (data) => ({ loaded: data?.loaded, failed: data?.failed ?? [], message: `Loaded ${data?.loaded} cookies${data?.failed?.length ? `; ${data.failed.length} could not be set` : ''}` })
     });
     server.tool('browser_status', 'Show whether a browser session is running, which browser, and whether it is shared with the CLI daemon', {}, async () => {
         try {

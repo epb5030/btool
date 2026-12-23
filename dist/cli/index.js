@@ -159,7 +159,7 @@ export async function handleCLI(args) {
             const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
             if (res.success) {
                 const size = res.data.width ? ` (${res.data.width}x${res.data.height})` : '';
-                console.log(`✓ Screenshot saved: ${res.data.path}${size}`);
+                console.log(`✓ Screenshot saved: ${res.data.path}${size}${res.data.temporary ? ' (temporary: removed by btool stop; use -o to keep it)' : ''}`);
             }
             else {
                 console.error(`✗ Error: ${res.error}`);
@@ -205,7 +205,7 @@ export async function handleCLI(args) {
                 const targetPath = args[2] || 'cookies.json';
                 const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
                 if (res.success) {
-                    console.log(`✓ Cookies saved to: ${res.data.path}`);
+                    console.log(`✓ Saved ${res.data.count} cookies to: ${res.data.path} (keep it private: it can hold logins)`);
                 }
                 else {
                     console.error(`✗ Error: ${res.error}`);
@@ -220,7 +220,12 @@ export async function handleCLI(args) {
                 }
                 const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
                 if (res.success) {
-                    console.log(`✓ Loaded ${res.data.loaded} cookies.`);
+                    const failed = res.data.failed ?? [];
+                    console.log(`${failed.length ? '⚠' : '✓'} Loaded ${res.data.loaded} cookies.${failed.length ? ` ${failed.length} could not be set:` : ''}`);
+                    for (const f of failed)
+                        console.log(`  ${f.name}${f.domain ? ` (${f.domain})` : ''}: ${f.error}`);
+                    if (failed.length)
+                        process.exit(1);
                 }
                 else {
                     console.error(`✗ Error: ${res.error}`);
@@ -545,6 +550,8 @@ export async function handleCLI(args) {
             const res = await DaemonClient.send({ action: 'status' });
             if (res.success) {
                 console.log(`Active browser: ${res.data.activeBrowser || 'None'}${res.data.port ? ` (debugging port ${res.data.port})` : ''}`);
+                if (!res.data.activeBrowser && res.data.lost)
+                    console.log(`Last session ended: ${res.data.lost}`);
                 if (res.data.pid)
                     console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
                 console.log(`Log: ${logPath()}`);

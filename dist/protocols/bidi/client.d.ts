@@ -15,6 +15,8 @@ export declare class BiDiClient {
     private messageId;
     private pendingRequests;
     private eventHandlers;
+    /** Called when the connection closes on its own (not through close()). */
+    onClose?: () => void;
     constructor(url: string, defaultTimeoutMs?: number);
     connect(timeoutMs?: number): Promise<void>;
     send(method: string, params?: Record<string, any>, options?: {

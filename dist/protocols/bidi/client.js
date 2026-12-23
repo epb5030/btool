@@ -6,6 +6,8 @@ export class BiDiClient {
     messageId = 1;
     pendingRequests = new Map();
     eventHandlers = new Map();
+    /** Called when the connection closes on its own (not through close()). */
+    onClose;
     constructor(url, defaultTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
         this.url = url;
         this.defaultTimeoutMs = defaultTimeoutMs;
@@ -70,9 +72,15 @@ export class BiDiClient {
                         }
                     }
                 };
-                this.ws.onclose = () => {
+                const ws = this.ws;
+                ws.onclose = () => {
+                    // close() clears this.ws first, so a match means the other end went away.
+                    const unexpected = this.ws === ws;
                     this.rejectAll(new Error('BiDi WebSocket closed'));
-                    this.ws = null;
+                    if (unexpected) {
+                        this.ws = null;
+                        this.onClose?.();
+                    }
                 };
             }
             catch (err) {

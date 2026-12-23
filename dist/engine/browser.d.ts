@@ -1,4 +1,5 @@
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
+import { CookieLoadFailure, StoredCookie } from './cookies.js';
 import { A11yNode } from './a11y.js';
 import { MouseButton } from './input.js';
 /** Turn a BiDi script.evaluate / CDP Runtime.evaluate exception into a readable message. */
@@ -53,6 +54,8 @@ export interface ScreenshotOptions {
     fullPage?: boolean;
     /** Only this element (CSS selector or numeric btool ID from `elements`). */
     selector?: string;
+    /** With no output path: false writes no file and only returns the image. Default true. */
+    save?: boolean;
 }
 /** A numeric target is a btool element ID from `elements`; anything else is a CSS selector. */
 export declare function toSelector(target: string): string;
@@ -90,6 +93,28 @@ export declare class BrowserEngine {
     static readonly BINARY_CANDIDATES: Record<BrowserType, string[]>;
     static findBinary(type: BrowserType): string;
     private launching;
+    private closing;
+    private lost;
+    /** Called when the browser goes away on its own after startup (closed, crashed or killed). */
+    onBrowserLost?: (reason: string) => void;
+    /** Why the last session ended on its own, until the next start. */
+    get lostReason(): string | null;
+    /**
+     * Whether a page's dialog is accepted (else dismissed). One left open blocks the page's
+     * scripts, so every later command hung until it timed out (#34). An alert has only OK, and
+     * accepting beforeunload lets navigate and tab close go ahead; confirm and prompt are
+     * dismissed, the safe answer, as if the user pressed Cancel.
+     */
+    static acceptsDialog(kind: string): boolean;
+    private onBiDiPrompt;
+    private onCdpDialog;
+    private notConnected;
+    /**
+     * After startup, nothing else notices the browser exiting or its debugging connection
+     * dropping. Without this the session kept looking active: every command failed, start
+     * refused, and the temp profile stayed in /tmp until stop.
+     */
+    private watchBrowser;
     /** True while a browser is running or being started. */
     get isActive(): boolean;
     launch(options: LaunchOptions): Promise<void>;
@@ -108,6 +133,10 @@ export declare class BrowserEngine {
     private tabOrder;
     /** CDP sessions already attached and enabled, by target id. */
     private cdpSessions;
+    /** CDP sessions attached with only Page enabled (enough to hear dialogs), by target id. */
+    private cdpAttached;
+    /** One attach per tab, even when a new tab is followed while it is still being attached. */
+    private cdpSessionFor;
     /** BiDi iframe context -> parent context. */
     private frameParent;
     /** The tab (top-level context) a BiDi context belongs to. */
@@ -264,14 +293,27 @@ export declare class BrowserEngine {
      * `selector` (CSS or a btool element ID) just that element's box, scrolled into view.
      */
     captureScreenshot(outputPath?: string, options?: ScreenshotOptions): Promise<{
-        path: string;
+        path?: string;
+        temporary?: boolean;
         base64: string;
         width?: number;
         height?: number;
     }>;
-    getCookies(): Promise<any[]>;
-    saveCookies(filePath: string): Promise<string>;
-    loadCookies(filePath: string): Promise<number>;
+    /** Every cookie in the browser, in btool's own format (see cookies.ts). */
+    getCookies(): Promise<StoredCookie[]>;
+    /** Written 0600: the file can hold login sessions. */
+    saveCookies(filePath: string): Promise<{
+        path: string;
+        count: number;
+    }>;
+    /**
+     * Load a file saved by either browser (or an older btool). Each cookie that can't be set is
+     * reported rather than skipped or half-set through document.cookie (#37).
+     */
+    loadCookies(filePath: string): Promise<{
+        loaded: number;
+        failed: CookieLoadFailure[];
+    }>;
     getLogs(clear?: boolean, errorsOnly?: boolean): LogEntry[];
     getNetwork(clear?: boolean, failedOnly?: boolean): NetworkEvent[];
     /**
@@ -280,4 +322,8 @@ export declare class BrowserEngine {
      */
     private static terminate;
     close(): Promise<void>;
+    private shots;
+    /** Cached as a promise, so screenshots taken at the same time share one dir. */
+    private shotsDir;
+    private closeNow;
 }

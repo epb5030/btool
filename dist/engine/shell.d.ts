@@ -14,6 +14,12 @@ export interface ExecOptions {
     /** Per-stream output cap; extra output is dropped and `truncated` is set. */
     maxBuffer?: number;
 }
+/**
+ * After the shell exits, how long to keep reading output still in the pipes. A background
+ * process the command started (`server &`) inherits the pipes and holds them open, so waiting
+ * for them to close would wait for that process too.
+ */
+export declare const OUTPUT_GRACE_MS = 200;
 export declare class ShellRunner {
     static run(command: string, cwdOrOptions?: string | ExecOptions): Promise<ExecResult>;
 }

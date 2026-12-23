@@ -7,7 +7,7 @@ export interface LogEntry {
     text: string;
     timestamp: number;
     /** console: console.* calls; exception: uncaught errors; browser: the browser's own messages (CSP, network, ...). */
-    type: 'console' | 'exception' | 'browser';
+    type: 'console' | 'exception' | 'browser' | 'dialog';
     url?: string;
 }
 export interface NetworkEvent {
@@ -56,6 +56,8 @@ export declare class Capture {
      * browsing context it accepts (it gets undefined when the context isn't known).
      */
     inFlight(inContext?: (context: string | undefined) => boolean): number;
+    /** An alert/confirm/prompt/beforeunload the page opened, and what was done with it. */
+    onDialog(kind: string, message: string, outcome: string, url?: string): void;
     private addLog;
     private startRequest;
     private finish;

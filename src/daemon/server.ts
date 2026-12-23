@@ -56,6 +56,7 @@ export class DaemonServer {
   constructor(options: DaemonServerOptions = {}) {
     this.socket = options.socket ?? socketPath();
     this.log = options.log ?? (() => {});
+    this.engine.onBrowserLost = (reason) => this.log(`browser lost: ${reason}; session cleaned up`);
   }
 
   /** Stop listening and remove the socket file; already-open connections can still be answered. */
@@ -227,7 +228,9 @@ export class DaemonServer {
         }
         case 'screenshot': {
           const { path: target, fullPage, selector, includeData } = req.payload || {};
-          const { base64, ...shot } = await this.engine.captureScreenshot(target, { fullPage, selector });
+          // Returned inline with no path asked for: no file is needed (#38).
+          const save = !(includeData && !target);
+          const { base64, ...shot } = await this.engine.captureScreenshot(target, { fullPage, selector, save });
           // The image is already on disk; only send it back when asked (MCP shows it inline).
           return { success: true, data: includeData ? { ...shot, base64 } : shot };
         }
@@ -240,12 +243,11 @@ export class DaemonServer {
           return { success: true, data: cookies };
         }
         case 'cookies-save': {
-          const savedPath = await this.engine.saveCookies(req.payload.path);
-          return { success: true, data: { path: savedPath } };
+          const saved = await this.engine.saveCookies(req.payload.path);
+          return { success: true, data: saved };
         }
         case 'cookies-load': {
-          const count = await this.engine.loadCookies(req.payload.path);
-          return { success: true, data: { loaded: count } };
+          return { success: true, data: await this.engine.loadCookies(req.payload.path) };
         }
         case 'logs': {
           const logs = this.engine.getLogs(Boolean(req.payload?.clear), Boolean(req.payload?.errorsOnly));
@@ -261,7 +263,7 @@ export class DaemonServer {
           return { success: true, data: res };
         }
         case 'status': {
-          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket } };
+          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason } };
         }
         case 'wait-for': {
           const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
