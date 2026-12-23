@@ -63,7 +63,8 @@ export async function handleCLI(args) {
             let port; // default: the browser picks a free port
             let restart = false;
             let viewport;
-            let downloadDir;
+            // Like BTOOL_BINARY: the client's environment, not that of a daemon from an earlier start.
+            let downloadDir = process.env.BTOOL_DOWNLOADS ? path.resolve(process.env.BTOOL_DOWNLOADS) : undefined;
             // Sent with the request: a daemon that was already running has an older environment.
             let binary = process.env.BTOOL_BINARY || undefined;
             for (let i = 1; i < args.length; i++) {

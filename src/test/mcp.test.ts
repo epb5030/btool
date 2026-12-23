@@ -65,6 +65,26 @@ describe('MCP tools go through the backend', () => {
     assert.deepStrictEqual(requests[2], { action: 'cookies-save', payload: { path: path.resolve('c.json') }, timeoutMs: 120000 });
   });
 
+  test('browser_start sends this process\'s BTOOL_BINARY and BTOOL_DOWNLOADS, not the daemon\'s', async () => {
+    const saved = { bin: process.env.BTOOL_BINARY, dl: process.env.BTOOL_DOWNLOADS };
+    process.env.BTOOL_BINARY = '/opt/ff/firefox';
+    process.env.BTOOL_DOWNLOADS = 'dl-here';
+    try {
+      const { backend, requests } = fakeBackend();
+      const client = await connect(backend);
+      await client.callTool({ name: 'browser_start', arguments: { browser: 'zen' } });
+      assert.strictEqual(requests[0].payload.binary, '/opt/ff/firefox');
+      assert.strictEqual(requests[0].payload.downloadDir, path.resolve('dl-here'));
+      await client.callTool({ name: 'browser_start', arguments: { browser: 'zen', downloadDir: 'mine' } });
+      assert.strictEqual(requests[1].payload.downloadDir, path.resolve('mine'), 'an explicit downloadDir wins');
+    } finally {
+      for (const [k, v] of [['BTOOL_BINARY', saved.bin], ['BTOOL_DOWNLOADS', saved.dl]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
+
   test('system_exec defaults cwd to the MCP server\'s and has no round-trip timeout', async () => {
     const { backend, requests } = fakeBackend({ exec: { success: true, data: { exitCode: 0, stdout: 'x', stderr: '' } } });
     const client = await connect(backend);

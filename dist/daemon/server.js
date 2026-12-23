@@ -162,8 +162,16 @@ export class DaemonServer {
                     const restarted = restart && this.engine.isActive;
                     // The client's choice only: this daemon's own environment may date from an earlier start.
                     await this.engine.launch({ browser, headless, profile, port, restart, downloadDir, binary: binary || null });
-                    if (viewport)
-                        await this.engine.setViewport(viewport);
+                    if (viewport) {
+                        try {
+                            await this.engine.setViewport(viewport);
+                        }
+                        catch (err) {
+                            // A start that reports failure must not leave the browser running.
+                            await this.engine.close();
+                            throw err;
+                        }
+                    }
                     const actualPort = this.engine.debugPort;
                     return { success: true, data: { browser, port: actualPort, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser} (debugging port ${actualPort})` } };
                 }

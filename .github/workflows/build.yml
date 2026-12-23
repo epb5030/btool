@@ -42,6 +42,8 @@ jobs:
   # (same CDP path) and Firefox for Zen (same WebDriver BiDi path).
   browser-smoke:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 15
     strategy:
       fail-fast: false

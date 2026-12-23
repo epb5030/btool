@@ -336,7 +336,6 @@ export declare class BrowserEngine {
     }>;
     /** Press a key or chord ("Enter", "Escape", "Control+a", "Shift+Tab"), optionally on `target`. */
     press(chord: string, target?: string): Promise<void>;
-    /** Choose options of a <select> by value or visible label; several for a multiple select. */
     /**
      * Set the files of an <input type=file> (#41), as choosing them in the file picker would
      * (which automation can't drive): the browser fires input and change. Paths are resolved
@@ -350,6 +349,7 @@ export declare class BrowserEngine {
     }>;
     /** BiDi: find the input again from each iframe of the current tab and set the files there. */
     private setFilesInFrames;
+    /** Choose options of a <select> by value or visible label; several for a multiple select. */
     select(target: string, values: string[]): Promise<{
         selected: string[];
     }>;

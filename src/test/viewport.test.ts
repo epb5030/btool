@@ -12,6 +12,7 @@ describe('viewport (#42)', () => {
     assert.throws(() => parseViewport('10x10'), /out of range/);
     assert.throws(() => parseViewport('wide'), /Bad viewport 'wide'/);
     assert.throws(() => parseViewport('800x600', 0), /Bad scale/);
+    assert.throws(() => parseViewport('mobile', 20), /Bad scale/);
   });
 
   test('Brave: every enabled tab, tabs enabled later, mobile adds touch and UA; reset restores the UA', async () => {

@@ -155,6 +155,7 @@ export const VIEWPORT_PRESETS: Record<string, Viewport> = {
 export function parseViewport(spec: string, scale?: number): Viewport | undefined {
   const s = spec.trim().toLowerCase();
   if (s === 'reset') return undefined;
+  if (scale !== undefined && !(scale > 0 && scale <= 10)) throw new Error(`Bad scale ${scale}: use a number above 0, up to 10`);
   const preset = VIEWPORT_PRESETS[s];
   if (preset) return scale === undefined ? { ...preset } : { ...preset, deviceScaleFactor: scale };
   const m = /^(\d{2,5})\s*[x×]\s*(\d{2,5})$/.exec(s);
@@ -162,7 +163,6 @@ export function parseViewport(spec: string, scale?: number): Viewport | undefine
   const width = Number(m[1]);
   const height = Number(m[2]);
   if (width < 50 || height < 50 || width > 10000 || height > 10000) throw new Error(`Viewport ${width}x${height} is out of range (50 to 10000)`);
-  if (scale !== undefined && !(scale > 0 && scale <= 10)) throw new Error(`Bad scale ${scale}: use a number above 0, up to 10`);
   return { width, height, deviceScaleFactor: scale ?? 1 };
 }
 
@@ -1385,7 +1385,6 @@ export class BrowserEngine {
     else await this.dispatchCdp(calls!);
   }
 
-  /** Choose options of a <select> by value or visible label; several for a multiple select. */
   /**
    * Set the files of an <input type=file> (#41), as choosing them in the file picker would
    * (which automation can't drive): the browser fires input and change. Paths are resolved
@@ -1474,6 +1473,7 @@ export class BrowserEngine {
     return false;
   }
 
+  /** Choose options of a <select> by value or visible label; several for a multiple select. */
   async select(target: string, values: string[]): Promise<{ selected: string[] }> {
     if (values.length === 0) throw new Error('Give at least one option value or label');
     const selector = toSelector(target);
