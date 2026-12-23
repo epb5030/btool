@@ -134,6 +134,22 @@ export interface WaitResult {
 /** A wait that can't succeed by retrying (e.g. an invalid selector). */
 class WaitAbort extends Error {}
 
+export const DIALOG_MODES = ['default', 'accept', 'dismiss', 'manual'] as const;
+export type DialogMode = (typeof DIALOG_MODES)[number];
+
+export interface PendingDialog {
+  id: number;
+  type: string;
+  message: string;
+  defaultPrompt?: string;
+  url?: string;
+  /** Tab (BiDi context / CDP target) it belongs to. */
+  tab?: string;
+  /** In the current tab: commands there are refused until it is answered. */
+  current?: boolean;
+  opened: number;
+}
+
 export interface ScreenshotOptions {
   /** The whole scrollable document, not just the viewport. */
   fullPage?: boolean;
@@ -228,22 +244,124 @@ export class BrowserEngine {
     return kind === 'alert' || kind === 'beforeunload';
   }
 
+  // ---- Dialogs (#34, #40) ----
+
+  private dialogMode: DialogMode = 'default';
+  private dialogPromptText: string | undefined;
+  private pending: Array<PendingDialog & { answer: (accept: boolean, text?: string) => Promise<void> }> = [];
+  private dialogWaiters: Array<(d: PendingDialog) => void> = [];
+  private dialogSeq = 0;
+
+  /**
+   * default: alert/beforeunload accepted, confirm/prompt dismissed. accept / dismiss: every
+   * dialog (a prompt gets `promptText`, else its default). manual: left open for
+   * answerDialog(); until then commands on that tab are refused instead of hanging.
+   */
+  setDialogMode(mode: DialogMode, promptText?: string): void {
+    if (!DIALOG_MODES.includes(mode)) throw new Error(`Unknown dialog mode '${mode}': use ${DIALOG_MODES.join(', ')}`);
+    this.dialogMode = mode;
+    this.dialogPromptText = promptText;
+  }
+
+  get dialogSettings(): { mode: DialogMode; promptText?: string } {
+    return this.dialogPromptText === undefined ? { mode: this.dialogMode } : { mode: this.dialogMode, promptText: this.dialogPromptText };
+  }
+
+  /** Dialogs left open (manual mode), oldest first. */
+  pendingDialogs(): PendingDialog[] {
+    return this.pending.map(({ answer, ...d }) => ({ ...d, current: this.isCurrentTab(d.tab) }));
+  }
+
+  /** The open dialog that blocks the current tab, if any. */
+  blockingDialog(): PendingDialog | undefined {
+    return this.pendingDialogs().find((d) => d.current);
+  }
+
+  /** Resolves when a dialog is left open in the current tab (manual mode). */
+  nextDialog(): { promise: Promise<PendingDialog>; cancel: () => void } {
+    let waiter: (d: PendingDialog) => void = () => {};
+    const promise = new Promise<PendingDialog>((resolve) => { waiter = resolve; });
+    this.dialogWaiters.push(waiter);
+    return { promise, cancel: () => { this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter); } };
+  }
+
+  /** Answer an open dialog: the current tab's, else the newest. */
+  async answerDialog(accept: boolean, text?: string): Promise<PendingDialog> {
+    if (this.pending.length === 0) throw new Error('No dialog is open');
+    const d = this.pending.find((x) => this.isCurrentTab(x.tab)) ?? this.pending[this.pending.length - 1];
+    await d.answer(accept, text);
+    this.pending = this.pending.filter((x) => x !== d);
+    this.capture.onDialog(d.type, d.message, `${accept ? 'accepted' : 'dismissed'} by hand${accept && text !== undefined ? ` with ${JSON.stringify(text)}` : ''}`);
+    const { answer, ...info } = d;
+    return info;
+  }
+
+  private isCurrentTab(tab: string | undefined): boolean {
+    if (!tab) return false;
+    if (this.bidi) return this.topContext(tab) === this.currentContextId;
+    return tab === this.cdp?.targetId;
+  }
+
+  private onDialogOpened(
+    raw: { type: string; message: string; defaultPrompt?: string; url?: string },
+    tab: string | undefined,
+    answer: (accept: boolean, text?: string) => Promise<void>
+  ): void {
+    const type = raw?.type ?? 'alert';
+    const message = raw?.message ?? '';
+    if (this.dialogMode === 'manual') {
+      const d: PendingDialog = { id: ++this.dialogSeq, type, message, opened: Date.now() };
+      if (tab) d.tab = tab;
+      if (raw.defaultPrompt) d.defaultPrompt = raw.defaultPrompt;
+      if (raw.url) d.url = raw.url;
+      this.pending.push({ ...d, answer });
+      this.capture.onDialog(type, message, 'left open', raw.url);
+      if (this.isCurrentTab(tab)) {
+        const waiters = this.dialogWaiters;
+        this.dialogWaiters = [];
+        for (const w of waiters) w({ ...d, current: true });
+      }
+      return;
+    }
+    const accept = this.dialogMode === 'accept' || (this.dialogMode === 'default' && BrowserEngine.acceptsDialog(type));
+    const text = accept && type === 'prompt' ? (this.dialogPromptText ?? raw.defaultPrompt) : undefined;
+    this.capture.onDialog(type, message, accept ? (text !== undefined && type === 'prompt' ? `accepted with ${JSON.stringify(text)}` : 'accepted') : 'dismissed', raw.url);
+    answer(accept, text).catch(() => {});
+  }
+
+  /** A dialog closed some other way (page navigated, tab closed): forget it. */
+  private onDialogClosed(tab: string | undefined): void {
+    this.pending = this.pending.filter((d) => d.tab !== tab);
+  }
+
   private onBiDiPrompt(p: any): void {
     // The session's prompt handler may already have answered it (handler accept/dismiss).
     if (p?.handler === 'accept' || p?.handler === 'dismiss') {
       this.capture.onDialog(p.type, p.message, `${p.handler}ed by the browser`);
       return;
     }
-    const accept = BrowserEngine.acceptsDialog(p?.type);
-    this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed');
-    this.bidi?.send('browsingContext.handleUserPrompt', { context: p?.context, accept }).catch(() => {});
+    this.onDialogOpened({ type: p?.type, message: p?.message, defaultPrompt: p?.defaultValue }, p?.context, async (accept, text) => {
+      const params: Record<string, any> = { context: p?.context, accept };
+      if (text !== undefined) params.userText = text;
+      await this.bidi?.send('browsingContext.handleUserPrompt', params);
+    });
   }
 
   private onCdpDialog(p: any, sessionId?: string): void {
-    const accept = BrowserEngine.acceptsDialog(p?.type);
-    this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed', p?.url);
     // Answer in the tab that opened it, which may not be the current one.
-    this.cdp?.send('Page.handleJavaScriptDialog', { accept }, { sessionId }).catch(() => {});
+    this.onDialogOpened(p, this.targetOfSession(sessionId), async (accept, text) => {
+      const params: Record<string, any> = { accept };
+      if (text !== undefined) params.promptText = text;
+      await this.cdp?.send('Page.handleJavaScriptDialog', params, { sessionId });
+    });
+  }
+
+  /** CDP session id -> target (tab) id. */
+  private sessionTarget = new Map<string, string>();
+
+  private targetOfSession(sessionId: string | undefined): string | undefined {
+    if (!sessionId) return this.cdp?.targetId ?? undefined;
+    return this.sessionTarget.get(sessionId);
   }
 
   private notConnected(): Error {
@@ -437,7 +555,7 @@ export class BrowserEngine {
       }
 
       // Track tabs and popups as they open and close; answer dialogs.
-      for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed', 'browsingContext.userPromptOpened']) {
+      for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed', 'browsingContext.userPromptOpened', 'browsingContext.userPromptClosed']) {
         try {
           await this.bidi.send('session.subscribe', { events: [event] });
         } catch {
@@ -453,6 +571,7 @@ export class BrowserEngine {
         this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
       });
       this.bidi.on('browsingContext.userPromptOpened', (p) => this.onBiDiPrompt(p));
+      this.bidi.on('browsingContext.userPromptClosed', (p) => this.onDialogClosed(p?.context));
       this.bidi.on('browsingContext.contextDestroyed', (p) => {
         if (p?.parent) {
           this.frameParent.delete(p.context);
@@ -478,11 +597,13 @@ export class BrowserEngine {
       const firstSession = await this.cdp.attachToPage();
       await this.enableCdpSession();
       this.cdpSessions.set(this.cdp.targetId!, firstSession);
+      this.sessionTarget.set(firstSession, this.cdp.targetId!);
       for (const event of Capture.CDP_EVENTS) {
         this.cdp.on(event, (params) => this.capture.onCDP(event, params));
       }
       // Answer dialogs in every tab, current or not: one left open freezes its page.
       this.cdp.onAnySession('Page.javascriptDialogOpening', (p, sessionId) => this.onCdpDialog(p, sessionId));
+      this.cdp.onAnySession('Page.javascriptDialogClosed', (_p, sessionId) => this.onDialogClosed(this.targetOfSession(sessionId)));
 
       // Track tabs and popups (browser-level events, so they arrive whichever tab is current).
       const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
@@ -529,6 +650,7 @@ export class BrowserEngine {
       const cdp = this.cdp!;
       attached = (async () => {
         const sessionId = await cdp.attachToTarget(targetId);
+        this.sessionTarget.set(sessionId, targetId);
         // Page.enable makes the browser report dialogs on this session, including one already open.
         await cdp.send('Page.enable', {}, { sessionId });
         return sessionId;
@@ -569,6 +691,7 @@ export class BrowserEngine {
     this.tabOrder = this.tabOrder.filter((t) => t !== id);
     this.cdpSessions.delete(id);
     this.cdpAttached.delete(id);
+    this.onDialogClosed(id);
     // If the current tab went away (a popup closed itself), carry on in the last one left.
     if (id === this.currentTabId && this.tabOrder.length > 0) {
       this.switchTab(this.tabOrder[this.tabOrder.length - 1]).catch(() => {});
@@ -1615,6 +1738,8 @@ export class BrowserEngine {
     this.tabOrder = [];
     this.cdpSessions.clear();
     this.cdpAttached.clear();
+    this.sessionTarget.clear();
+    this.pending = [];
     this.frameParent.clear();
   }
 }

@@ -1,13 +1,17 @@
+import { PendingDialog } from '../engine/browser.js';
 import { socketPath } from './paths.js';
 export { socketPath };
 export interface DaemonRequest {
-    action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for';
+    action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog';
     payload?: any;
 }
+export declare function describeDialog(d: PendingDialog): string;
 export interface DaemonResponse {
     success: boolean;
     data?: any;
     error?: string;
+    /** The command opened a dialog that is left open (dialog mode manual) before it finished. */
+    dialog?: PendingDialog;
 }
 export interface DaemonServerOptions {
     /** Socket to listen on. Default: socketPath() (BTOOL_SOCKET or ~/.btool.sock). */
@@ -33,6 +37,7 @@ export declare class DaemonServer {
     start(): Promise<void>;
     /** Run one request against the browser engine. Errors come back as `{ success: false }`. */
     handle(req: DaemonRequest): Promise<DaemonResponse>;
+    private dispatch;
     /** Close the browser and remove the socket, without exiting. */
     cleanup(): Promise<void>;
     shutdown(): Promise<void>;

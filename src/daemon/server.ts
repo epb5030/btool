@@ -1,6 +1,6 @@
 import * as net from 'node:net';
 import * as fs from 'node:fs';
-import { BrowserEngine } from '../engine/browser.js';
+import { BrowserEngine, PendingDialog } from '../engine/browser.js';
 import { ShellRunner } from '../engine/shell.js';
 import { socketPath } from './paths.js';
 import { probeDaemon } from './client.js';
@@ -8,14 +8,23 @@ import { probeDaemon } from './client.js';
 export { socketPath };
 
 export interface DaemonRequest {
-  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for';
+  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog';
   payload?: any;
+}
+
+/** Actions that run in the current tab's page, so an open dialog there blocks them. */
+const PAGE_ACTIONS = new Set<string>(['navigate', 'evaluate', 'click', 'fill', 'type', 'press', 'hover', 'select', 'scroll', 'snapshot', 'screenshot', 'elements', 'wait-for']);
+
+export function describeDialog(d: PendingDialog): string {
+  return `${d.type} dialog ${JSON.stringify(d.message)}`;
 }
 
 export interface DaemonResponse {
   success: boolean;
   data?: any;
   error?: string;
+  /** The command opened a dialog that is left open (dialog mode manual) before it finished. */
+  dialog?: PendingDialog;
 }
 
 export interface DaemonServerOptions {
@@ -146,6 +155,29 @@ export class DaemonServer {
 
   /** Run one request against the browser engine. Errors come back as `{ success: false }`. */
   async handle(req: DaemonRequest): Promise<DaemonResponse> {
+    if (!PAGE_ACTIONS.has(req.action)) return this.dispatch(req);
+    // A dialog left open (dialog mode manual) blocks the page: refuse rather than hang.
+    const blocking = this.engine.blockingDialog();
+    if (blocking) {
+      return { success: false, error: `A ${describeDialog(blocking)} is open in this tab. Answer it first: btool dialog accept [text] | dismiss (MCP: browser_dialog).` };
+    }
+    // A command that opens one (a click on a confirm button) can't finish until it is answered,
+    // so return as soon as it opens; the command's own result arrives later and is dropped.
+    const opened = this.engine.nextDialog();
+    const work = this.dispatch(req);
+    try {
+      const first = await Promise.race([work, opened.promise.then((dialog) => ({ dialog }))]);
+      if ('dialog' in first && !('success' in first)) {
+        work.catch(() => {});
+        return { success: true, data: { dialogOpened: true }, dialog: first.dialog };
+      }
+      return first as DaemonResponse;
+    } finally {
+      opened.cancel();
+    }
+  }
+
+  private async dispatch(req: DaemonRequest): Promise<DaemonResponse> {
     try {
       switch (req.action) {
         case 'start': {
@@ -263,12 +295,25 @@ export class DaemonServer {
           return { success: true, data: res };
         }
         case 'status': {
-          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason } };
+          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason, dialogs: this.engine.pendingDialogs(), dialogMode: this.engine.dialogSettings.mode } };
         }
         case 'wait-for': {
           const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
           const result = await this.engine.waitFor({ selector, gone, text, url, networkIdleMs }, timeout);
           return { success: true, data: { ...result, selector, waited: true } };
+        }
+        case 'dialog': {
+          const { op = 'list', text, mode } = req.payload || {};
+          if (op === 'accept' || op === 'dismiss') {
+            const answered = await this.engine.answerDialog(op === 'accept', op === 'accept' ? text : undefined);
+            return { success: true, data: { answered, accepted: op === 'accept', pending: this.engine.pendingDialogs() } };
+          }
+          if (op === 'mode') {
+            this.engine.setDialogMode(mode, text);
+            return { success: true, data: { ...this.engine.dialogSettings, pending: this.engine.pendingDialogs() } };
+          }
+          if (op === 'list') return { success: true, data: { ...this.engine.dialogSettings, pending: this.engine.pendingDialogs() } };
+          return { success: false, error: `Unknown dialog op '${op}': use accept, dismiss, mode or list` };
         }
         case 'stop': {
           await this.engine.close();

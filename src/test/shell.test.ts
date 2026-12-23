@@ -102,7 +102,8 @@ describe('ShellRunner', () => {
 describe('daemon request handling', () => {
   function serverWithEngine(engine: Record<string, any>) {
     const server = new DaemonServer();
-    (server as any).engine = engine;
+    // No dialog open, none opening.
+    (server as any).engine = { blockingDialog: () => undefined, nextDialog: () => ({ promise: new Promise(() => {}), cancel() {} }), ...engine };
     return (req: any) => server.handle(req);
   }
 

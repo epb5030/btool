@@ -39,6 +39,10 @@ export function createMcpServer(backend: Backend): McpServer {
         if (!res.success) {
           return { content: [json({ action: spec.name, success: false, error: res.error })], isError: true };
         }
+        if (res.dialog) {
+          // The action opened a dialog that is left open (dialog mode manual): it can't finish until answered.
+          return { content: [json({ action: spec.name, success: true, dialog: res.dialog, message: `The page opened a ${res.dialog.type} dialog ${JSON.stringify(res.dialog.message)} and is waiting: answer it with browser_dialog (accept or dismiss)` })] };
+        }
         const shaped = spec.result ? spec.result(res.data, args) : {};
         if (Array.isArray(shaped)) return { content: shaped };
         return { content: [json({ action: spec.name, success: true, ...shaped })] };
@@ -137,6 +141,21 @@ export function createMcpServer(backend: Backend): McpServer {
       timeoutMs: DEFAULT_DAEMON_TIMEOUT_MS + (waitForMs ?? 0)
     }),
     result: (_data, { target, waitForMs }) => ({ target, waitForMs, message: `Clicked ${target}` })
+  });
+
+  register({
+    name: 'browser_dialog',
+    description: 'Page dialogs (alert, confirm, prompt, beforeunload). By default they are answered at once (alert/beforeunload accepted, confirm/prompt dismissed) and logged. action "mode" changes that: accept or dismiss every dialog, or manual to leave them open; an open dialog blocks its tab until answered with accept or dismiss.',
+    shape: {
+      action: z.enum(['list', 'accept', 'dismiss', 'mode']).default('list').describe('list open dialogs, answer the current tab\'s (else the newest), or set the mode'),
+      text: z.string().optional().describe('accept: text to enter in a prompt. mode accept: text every prompt gets'),
+      mode: z.enum(['default', 'accept', 'dismiss', 'manual']).optional().describe('For action "mode"')
+    },
+    request: ({ action, text, mode }) => {
+      if (action === 'mode' && !mode) throw new Error('action "mode" needs mode: default, accept, dismiss or manual');
+      return { action: 'dialog', payload: { op: action, text, mode } };
+    },
+    result: (data) => data
   });
 
   register({

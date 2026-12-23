@@ -49,6 +49,20 @@ export interface WaitResult {
     waitedMs: number;
     url?: string;
 }
+export declare const DIALOG_MODES: readonly ["default", "accept", "dismiss", "manual"];
+export type DialogMode = (typeof DIALOG_MODES)[number];
+export interface PendingDialog {
+    id: number;
+    type: string;
+    message: string;
+    defaultPrompt?: string;
+    url?: string;
+    /** Tab (BiDi context / CDP target) it belongs to. */
+    tab?: string;
+    /** In the current tab: commands there are refused until it is answered. */
+    current?: boolean;
+    opened: number;
+}
 export interface ScreenshotOptions {
     /** The whole scrollable document, not just the viewport. */
     fullPage?: boolean;
@@ -106,8 +120,41 @@ export declare class BrowserEngine {
      * dismissed, the safe answer, as if the user pressed Cancel.
      */
     static acceptsDialog(kind: string): boolean;
+    private dialogMode;
+    private dialogPromptText;
+    private pending;
+    private dialogWaiters;
+    private dialogSeq;
+    /**
+     * default: alert/beforeunload accepted, confirm/prompt dismissed. accept / dismiss: every
+     * dialog (a prompt gets `promptText`, else its default). manual: left open for
+     * answerDialog(); until then commands on that tab are refused instead of hanging.
+     */
+    setDialogMode(mode: DialogMode, promptText?: string): void;
+    get dialogSettings(): {
+        mode: DialogMode;
+        promptText?: string;
+    };
+    /** Dialogs left open (manual mode), oldest first. */
+    pendingDialogs(): PendingDialog[];
+    /** The open dialog that blocks the current tab, if any. */
+    blockingDialog(): PendingDialog | undefined;
+    /** Resolves when a dialog is left open in the current tab (manual mode). */
+    nextDialog(): {
+        promise: Promise<PendingDialog>;
+        cancel: () => void;
+    };
+    /** Answer an open dialog: the current tab's, else the newest. */
+    answerDialog(accept: boolean, text?: string): Promise<PendingDialog>;
+    private isCurrentTab;
+    private onDialogOpened;
+    /** A dialog closed some other way (page navigated, tab closed): forget it. */
+    private onDialogClosed;
     private onBiDiPrompt;
     private onCdpDialog;
+    /** CDP session id -> target (tab) id. */
+    private sessionTarget;
+    private targetOfSession;
     private notConnected;
     /**
      * After startup, nothing else notices the browser exiting or its debugging connection

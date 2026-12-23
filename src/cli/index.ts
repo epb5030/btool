@@ -1,7 +1,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS, rotateLogIfLarge } from '../daemon/client.js';
-import { DaemonServer } from '../daemon/server.js';
+import { DaemonServer, DaemonRequest, DaemonResponse, describeDialog } from '../daemon/server.js';
+import type { PendingDialog } from '../engine/browser.js';
 import { logPath, socketPath } from '../daemon/paths.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
 
@@ -92,7 +93,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         process.exit(1);
       }
 
-      const res = await DaemonClient.send({
+      const res = await send({
         action: 'start',
         payload: { browser, headless, profile, port, restart }
       });
@@ -112,7 +113,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool navigate <url>');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'navigate', payload: { url } });
+      const res = await send({ action: 'navigate', payload: { url } });
       if (res.success) {
         console.log(`✓ Navigated to ${url}`);
       } else {
@@ -125,7 +126,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'snapshot': {
       const a11y = args.includes('--a11y');
       const json = args.includes('--json');
-      const res = await DaemonClient.send({ action: 'snapshot', payload: { a11y, json } });
+      const res = await send({ action: 'snapshot', payload: { a11y, json } });
       if (res.success) {
         if (json) {
           console.log(JSON.stringify(res.data, null, 2));
@@ -158,7 +159,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       }
 
-      const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
+      const res = await send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
       if (res.success) {
         const size = res.data.width ? ` (${res.data.width}x${res.data.height})` : '';
         console.log(`✓ Screenshot saved: ${res.data.path}${size}${res.data.temporary ? ' (temporary: removed by btool stop; use -o to keep it)' : ''}`);
@@ -171,7 +172,7 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'elements':
     case 'tags': {
-      const res = await DaemonClient.send({ action: 'elements' });
+      const res = await send({ action: 'elements' });
       if (res.success) {
         const items = res.data as Array<{ id: number; type: string; text: string; href?: string; where?: string }>;
         if (items.length === 0) {
@@ -193,7 +194,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'cookies': {
       const sub = args[1] || 'get';
       if (sub === 'get') {
-        const res = await DaemonClient.send({ action: 'cookies-get' });
+        const res = await send({ action: 'cookies-get' });
         if (res.success) {
           console.log(JSON.stringify(res.data, null, 2));
         } else {
@@ -202,7 +203,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       } else if (sub === 'save') {
         const targetPath = args[2] || 'cookies.json';
-        const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
+        const res = await send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
         if (res.success) {
           console.log(`✓ Saved ${res.data.count} cookies to: ${res.data.path} (keep it private: it can hold logins)`);
         } else {
@@ -215,7 +216,7 @@ export async function handleCLI(args: string[]): Promise<void> {
           console.error('Usage: btool cookies load <path>');
           process.exit(1);
         }
-        const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
+        const res = await send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
         if (res.success) {
           const failed: Array<{ name: string; domain?: string; error: string }> = res.data.failed ?? [];
           console.log(`${failed.length ? '⚠' : '✓'} Loaded ${res.data.loaded} cookies.${failed.length ? ` ${failed.length} could not be set:` : ''}`);
@@ -235,7 +236,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'logs': {
       const clear = args.includes('--clear');
       const errorsOnly = args.includes('--errors');
-      const res = await DaemonClient.send({ action: 'logs', payload: { clear, errorsOnly } });
+      const res = await send({ action: 'logs', payload: { clear, errorsOnly } });
       if (res.success) {
         let logs = res.data as Array<{ level: string; text: string; timestamp: number; type?: string; url?: string }>;
         if (logs.length === 0) {
@@ -257,7 +258,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'network': {
       const clear = args.includes('--clear');
       const failedOnly = args.includes('--failed');
-      const res = await DaemonClient.send({ action: 'network', payload: { clear, failedOnly } });
+      const res = await send({ action: 'network', payload: { clear, failedOnly } });
       if (res.success) {
         let events = res.data as Array<{ method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }>;
         if (events.length === 0) {
@@ -289,7 +290,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       }
       if (!selector) usage('click');
       // The daemon answers only after the post-click wait, so give the request that long on top.
-      const res = await DaemonClient.send(
+      const res = await send(
         { action: 'click', payload: { selector, waitForMs, ...opts } },
         DEFAULT_DAEMON_TIMEOUT_MS + waitForMs
       );
@@ -297,8 +298,27 @@ export async function handleCLI(args: string[]): Promise<void> {
       break;
     }
 
+    case 'dialog': {
+      const sub = args[1] ?? 'list';
+      let payload: Record<string, unknown>;
+      if (sub === 'accept') payload = { op: 'accept', text: args[2] };
+      else if (sub === 'dismiss') payload = { op: 'dismiss' };
+      else if (sub === 'list') payload = { op: 'list' };
+      else if (sub === 'auto' && ['default', 'accept', 'dismiss', 'off'].includes(args[2])) {
+        payload = { op: 'mode', mode: args[2] === 'off' ? 'manual' : args[2], text: args[3] };
+      } else usage('dialog');
+      const res = await send({ action: 'dialog', payload: payload! });
+      report(res, () => {
+        const d = res.data;
+        if (d.answered) return `✓ ${d.accepted ? 'Accepted' : 'Dismissed'} the ${describeDialog(d.answered)}${d.pending.length ? `\nStill open:\n${formatDialogs(d.pending)}` : ''}`;
+        const mode = d.mode === 'manual' ? 'off (dialogs stay open until answered)' : d.mode === 'default' ? 'default (alert/beforeunload accepted, confirm/prompt dismissed)' : `${d.mode} (every dialog${d.promptText !== undefined ? `; prompts get ${JSON.stringify(d.promptText)}` : ''})`;
+        return `Dialogs answered automatically: ${mode}${d.pending.length ? `\nOpen:\n${formatDialogs(d.pending)}` : '\nNo dialog is open.'}`;
+      });
+      break;
+    }
+
     case 'tabs': {
-      const res = await DaemonClient.send({ action: 'tabs' });
+      const res = await send({ action: 'tabs' });
       report(res, () => formatTabs(res.data.tabs) + (res.data.followPopups ? '\n(following popups)' : ''));
       break;
     }
@@ -311,7 +331,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       else if (sub === 'follow' && (args[2] === 'on' || args[2] === 'off')) payload = { op: 'follow', follow: args[2] === 'on' };
       else if (sub && sub !== 'follow') payload = { op: 'switch', ref: sub };
       else usage('tab');
-      const res = await DaemonClient.send({ action: 'tab', payload: payload! });
+      const res = await send({ action: 'tab', payload: payload! });
       report(res, () => {
         if (payload.op === 'follow') return `✓ ${res.data.followPopups ? 'Following' : 'Not following'} popups`;
         const cur = res.data.current;
@@ -324,7 +344,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'hover': {
       const selector = args[1];
       if (!selector) usage('hover');
-      const res = await DaemonClient.send({ action: 'hover', payload: { selector, force: args.includes('--force') } });
+      const res = await send({ action: 'hover', payload: { selector, force: args.includes('--force') } });
       report(res, () => `✓ Hovering over ${selector}`);
       break;
     }
@@ -341,7 +361,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       // `type <text>` types into whatever has focus; `type <selector> <text>` focuses it first.
       if (positional.length < 1 || positional.length > 2) usage('type');
       const [selector, text] = positional.length === 2 ? positional : [undefined, positional[0]];
-      const res = await DaemonClient.send(
+      const res = await send(
         { action: 'type', payload: { selector, text, clear, delayMs } },
         DEFAULT_DAEMON_TIMEOUT_MS + (delayMs ?? 0) * [...text].length
       );
@@ -359,7 +379,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         else usage('press', `unexpected argument '${args[i]}'`);
       }
       if (!key) usage('press');
-      const res = await DaemonClient.send({ action: 'press', payload: { key, selector } });
+      const res = await send({ action: 'press', payload: { key, selector } });
       report(res, () => `✓ Pressed ${key}${selector ? ` on ${selector}` : ''}`);
       break;
     }
@@ -368,7 +388,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       const selector = args[1];
       const values = args.slice(2);
       if (!selector || values.length === 0) usage('select');
-      const res = await DaemonClient.send({ action: 'select', payload: { selector, values } });
+      const res = await send({ action: 'select', payload: { selector, values } });
       report(res, () => `✓ Selected ${res.data.selected.map((v: string) => JSON.stringify(v)).join(', ')} in ${selector}`);
       break;
     }
@@ -385,7 +405,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       } else {
         usage('scroll');
       }
-      const res = await DaemonClient.send({ action: 'scroll', payload: payload! });
+      const res = await send({ action: 'scroll', payload: payload! });
       report(res, () => `✓ Scrolled (page at x=${res.data.scrollX}, y=${res.data.scrollY})`);
       break;
     }
@@ -417,7 +437,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id> | --network-idle [ms]  [--timeout <ms>]');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'wait-for', payload: { ...cond, timeout: timeoutMs } }, timeoutMs + 30000);
+      const res = await send({ action: 'wait-for', payload: { ...cond, timeout: timeoutMs } }, timeoutMs + 30000);
       if (res.success) {
         const what = cond.selector !== undefined ? `Element found: ${cond.selector}`
           : cond.gone !== undefined ? `Element gone: ${cond.gone}`
@@ -439,7 +459,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool fill <selector> <value>');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'fill', payload: { selector, value } });
+      const res = await send({ action: 'fill', payload: { selector, value } });
       if (res.success) {
         const kind = res.data?.kind ? ` (${res.data.kind})` : '';
         console.log(`✓ Filled ${selector}${kind}`);
@@ -456,7 +476,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool eval <expression>');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'evaluate', payload: { expression } });
+      const res = await send({ action: 'evaluate', payload: { expression } });
       if (res.success) {
         console.log(typeof res.data === 'object' ? JSON.stringify(res.data, null, 2) : res.data);
       } else {
@@ -493,7 +513,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>');
         process.exit(1);
       }
-      const res = await DaemonClient.send(
+      const res = await send(
         { action: 'exec', payload: { command: commandStr, cwd, timeoutMs } },
         timeoutMs ? timeoutMs + DEFAULT_DAEMON_TIMEOUT_MS : 0
       );
@@ -515,10 +535,11 @@ export async function handleCLI(args: string[]): Promise<void> {
         if (state === 'unresponsive') process.exit(1);
         return;
       }
-      const res = await DaemonClient.send({ action: 'status' });
+      const res = await send({ action: 'status' });
       if (res.success) {
         console.log(`Active browser: ${res.data.activeBrowser || 'None'}${res.data.port ? ` (debugging port ${res.data.port})` : ''}`);
         if (!res.data.activeBrowser && res.data.lost) console.log(`Last session ended: ${res.data.lost}`);
+        if (res.data.dialogs?.length) console.log(`Open dialogs:\n${formatDialogs(res.data.dialogs)}`);
         if (res.data.pid) console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
         console.log(`Log: ${logPath()}`);
       } else {
@@ -535,7 +556,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         if (state === 'unresponsive') process.exit(1);
         return;
       }
-      const res = await DaemonClient.send({ action: 'stop' });
+      const res = await send({ action: 'stop' });
       if (res.success) {
         console.log('✓ Stopped session and browser.');
       } else {
@@ -559,6 +580,7 @@ export function formatTabs(tabs: Array<{ index: number; id: string; url: string;
 }
 
 const USAGE: Record<string, string> = {
+  dialog: 'btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]',
   tab: 'btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off',
   click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',
   hover: 'btool hover <selector|id> [--force]',
@@ -572,6 +594,25 @@ function usage(command: string, problem?: string): never {
   if (problem) console.error(`✗ Error: ${problem}`);
   console.error(`Usage: ${USAGE[command]}`);
   process.exit(1);
+}
+
+/**
+ * Every CLI request goes through here. A command that opened a dialog left open (dialog mode
+ * manual) returns before its own result: say so and stop, instead of printing a result it
+ * doesn't have.
+ */
+async function send(request: DaemonRequest, timeoutMs?: number): Promise<DaemonResponse> {
+  const res = await DaemonClient.send(request, timeoutMs);
+  if (res.success && res.dialog) {
+    console.log(`⚠ The page opened a ${describeDialog(res.dialog)}${res.dialog.defaultPrompt ? ` (default ${JSON.stringify(res.dialog.defaultPrompt)})` : ''} and is waiting for an answer.`);
+    console.log('  Answer it with: btool dialog accept [text] | btool dialog dismiss');
+    process.exit(0);
+  }
+  return res;
+}
+
+export function formatDialogs(pending: PendingDialog[]): string {
+  return pending.map((d) => `${d.current ? '*' : ' '} ${describeDialog(d)}${d.defaultPrompt ? ` (default ${JSON.stringify(d.defaultPrompt)})` : ''}${d.current ? '' : ' (another tab)'}`).join('\n');
 }
 
 function report(res: { success: boolean; error?: string }, ok: () => string): void {
@@ -644,6 +685,7 @@ USAGE:
   btool network [--failed] [--clear]
   btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
   btool tabs
+  btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]
   btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off
   btool hover <selector|id> [--force]
   btool type [<selector|id>] <text> [--clear] [--delay <ms>]
