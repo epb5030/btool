@@ -1,5 +1,6 @@
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
 import { Route, RouteSpec } from './routes.js';
+import { Download } from './downloads.js';
 import { CookieLoadFailure, StoredCookie } from './cookies.js';
 import { A11yNode } from './a11y.js';
 import { MouseButton } from './input.js';
@@ -110,6 +111,8 @@ export interface LaunchOptions {
     port?: number;
     /** Close an already-running browser first instead of refusing to start. */
     restart?: boolean;
+    /** Where downloads are saved (#44). Default: defaultDownloadDir(), which survives stop. */
+    downloadDir?: string;
 }
 /** Thrown when launch() is called while a browser is already running (or starting). */
 export declare class BrowserAlreadyRunningError extends Error {
@@ -144,6 +147,26 @@ export declare class BrowserEngine {
      * dismissed, the safe answer, as if the user pressed Cancel.
      */
     static acceptsDialog(kind: string): boolean;
+    private downloads;
+    /** BiDi: whether the browser reports finished downloads (browsingContext.downloadEnd). */
+    private bidiDownloadEvents;
+    get downloadDir(): string | undefined;
+    listDownloads(): Download[];
+    /**
+     * Brave: save each download under a temporary GUID name, then rename it to the suggested
+     * name (made unique) when done, so the saved path is known and nothing is overwritten.
+     */
+    private watchCdpDownloads;
+    /**
+     * Zen/Firefox: the profile prefs already point downloads at the folder. Newer builds also
+     * take browser.setDownloadBehavior and report downloadEnd with the saved path; older ones
+     * are watched through the folder instead.
+     */
+    private watchBiDiDownloads;
+    /** Wait for a download that finishes (or finished since the last wait) and return it. */
+    waitForDownload(timeoutMs?: number): Promise<Download & {
+        waitedMs: number;
+    }>;
     private routes;
     /** BiDi: the intercept id while routes exist. */
     private bidiIntercept;

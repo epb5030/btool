@@ -16,7 +16,7 @@ function daemonLog(msg: string): void {
 
 /** The flags that take a value, per command (only these are parsed as flags there). */
 const VALUE_FLAGS: Record<string, string[]> = {
-  start: ['--browser', '--profile', '--port', '--viewport'],
+  start: ['--browser', '--profile', '--port', '--viewport', '--downloads'],
   viewport: ['--scale'],
   pdf: ['-o', '--output', '--format'],
   block: ['--method'],
@@ -70,6 +70,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       let port: number | undefined; // default: the browser picks a free port
       let restart = false;
       let viewport: Viewport | undefined;
+      let downloadDir: string | undefined;
 
       for (let i = 1; i < args.length; i++) {
         if (args[i] === '--browser' && args[i + 1]) {
@@ -88,6 +89,8 @@ export async function handleCLI(args: string[]): Promise<void> {
           port = parsePort(args[++i]);
         } else if (args[i] === '--restart') {
           restart = true;
+        } else if (args[i] === '--downloads' && args[i + 1]) {
+          downloadDir = path.resolve(args[++i]);
         } else if (args[i] === '--viewport' && args[i + 1]) {
           try {
             viewport = parseViewport(args[++i]);
@@ -107,7 +110,7 @@ export async function handleCLI(args: string[]): Promise<void> {
 
       const res = await send({
         action: 'start',
-        payload: { browser, headless, profile, port, restart, viewport }
+        payload: { browser, headless, profile, port, restart, viewport, downloadDir }
       });
 
       if (res.success) {
@@ -559,6 +562,8 @@ export async function handleCLI(args: string[]): Promise<void> {
           cond.url = args[++i];
         } else if (a === '--gone' && args[i + 1] !== undefined) {
           cond.gone = args[++i];
+        } else if (a === '--download') {
+          cond.download = 1;
         } else if (a === '--network-idle') {
           // Optional value: idle period in ms (default 500).
           cond.networkIdleMs = args[i + 1] !== undefined && /^\d+$/.test(args[i + 1]) ? parseMs(args[++i], '--network-idle') : 500;
@@ -570,11 +575,14 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       }
       if (Object.keys(cond).length !== 1) {
-        console.error('Usage: btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id> | --network-idle [ms]  [--timeout <ms>]');
+        console.error('Usage: btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id> | --network-idle [ms] | --download  [--timeout <ms>]');
         process.exit(1);
       }
       const res = await send({ action: 'wait-for', payload: { ...cond, timeout: timeoutMs } }, timeoutMs + 30000);
-      if (res.success) {
+      if (res.success && cond.download) {
+        const d = res.data.download;
+        console.log(`✓ Downloaded ${d.path} (${d.bytes ?? '?'} bytes, after ${d.waitedMs}ms)${d.url ? `\n  from ${d.url}` : ''}`);
+      } else if (res.success) {
         const what = cond.selector !== undefined ? `Element found: ${cond.selector}`
           : cond.gone !== undefined ? `Element gone: ${cond.gone}`
           : cond.text !== undefined ? `Text found: ${JSON.stringify(cond.text)}`
@@ -676,6 +684,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.log(`Active browser: ${res.data.activeBrowser || 'None'}${res.data.port ? ` (debugging port ${res.data.port})` : ''}`);
         if (!res.data.activeBrowser && res.data.lost) console.log(`Last session ended: ${res.data.lost}`);
         if (res.data.dialogs?.length) console.log(`Open dialogs:\n${formatDialogs(res.data.dialogs)}`);
+        if (res.data.downloadDir) console.log(`Downloads: ${res.data.downloadDir}${res.data.downloads ? ` (${res.data.downloads} this session)` : ''}`);
         if (res.data.pid) console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
         console.log(`Log: ${logPath()}`);
       } else {
@@ -722,7 +731,7 @@ const USAGE: Record<string, string> = {
   upload: 'btool upload <selector|id> <file>...',
   pdf: 'btool pdf [-o <path>] [--format A4|Letter|Legal|A3|A5|Tabloid] [--landscape] [--background]',
   viewport: 'btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]',
-  start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--restart]',
+  start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--downloads <dir>] [--restart]',
   dialog: 'btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]',
   tab: 'btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off',
   click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',

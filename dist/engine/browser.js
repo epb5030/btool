@@ -8,6 +8,7 @@ import { ProfileManager } from './profile.js';
 import { Capture } from './capture.js';
 import { withDeepDom } from './dom.js';
 import { RouteTable, mockResponse } from './routes.js';
+import { DownloadTracker, defaultDownloadDir, firefoxDownloadPrefs, uniquePath } from './downloads.js';
 import { fromBiDiCookie, fromCdpCookie, normalizeCookie, toBiDiCookie, toCdpCookie } from './cookies.js';
 import { A11Y_SCRIPT, formatA11y } from './a11y.js';
 import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
@@ -184,6 +185,98 @@ export class BrowserEngine {
      */
     static acceptsDialog(kind) {
         return kind === 'alert' || kind === 'beforeunload';
+    }
+    // ---- Downloads (#44) ----
+    downloads = null;
+    /** BiDi: whether the browser reports finished downloads (browsingContext.downloadEnd). */
+    bidiDownloadEvents = false;
+    get downloadDir() {
+        return this.downloads?.dir;
+    }
+    listDownloads() {
+        return this.downloads?.all() ?? [];
+    }
+    /**
+     * Brave: save each download under a temporary GUID name, then rename it to the suggested
+     * name (made unique) when done, so the saved path is known and nothing is overwritten.
+     */
+    async watchCdpDownloads() {
+        const cdp = this.cdp;
+        const tracker = this.downloads;
+        cdp.on('Browser.downloadWillBegin', (p) => tracker.begin(p.guid, p.url ?? '', p.suggestedFilename ?? ''));
+        cdp.on('Browser.downloadProgress', (p) => {
+            if (p.state === 'inProgress')
+                tracker.progress(p.guid, p.receivedBytes, p.totalBytes);
+            else if (p.state === 'canceled')
+                tracker.cancel(p.guid);
+            else if (p.state === 'completed') {
+                const name = tracker.all().find((d) => d.id === p.guid)?.suggestedName ?? 'download';
+                const from = path.join(tracker.dir, p.guid);
+                const to = uniquePath(tracker.dir, name);
+                fs.rename(from, to)
+                    .then(() => tracker.complete(p.guid, to), () => tracker.complete(p.guid, from));
+            }
+        });
+        await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: tracker.dir, eventsEnabled: true }, { browserLevel: true });
+    }
+    /**
+     * Zen/Firefox: the profile prefs already point downloads at the folder. Newer builds also
+     * take browser.setDownloadBehavior and report downloadEnd with the saved path; older ones
+     * are watched through the folder instead.
+     */
+    async watchBiDiDownloads() {
+        const bidi = this.bidi;
+        const tracker = this.downloads;
+        try {
+            await bidi.send('browser.setDownloadBehavior', { downloadBehavior: { type: 'allowed', destinationFolder: tracker.dir } });
+        }
+        catch {
+            // older build: the prefs do it
+        }
+        for (const event of ['browsingContext.downloadWillBegin', 'browsingContext.downloadEnd']) {
+            try {
+                await bidi.send('session.subscribe', { events: [event] });
+                if (event === 'browsingContext.downloadEnd')
+                    this.bidiDownloadEvents = true;
+            }
+            catch {
+                // not supported by this build
+            }
+        }
+        bidi.on('browsingContext.downloadWillBegin', (p) => tracker.begin(p.navigation ?? p.url, p.url ?? '', p.suggestedFilename ?? ''));
+        bidi.on('browsingContext.downloadEnd', (p) => {
+            const id = p.navigation ?? p.url;
+            if (p.status === 'complete' && p.filepath)
+                tracker.complete(id, p.filepath);
+            else if (p.status === 'canceled')
+                tracker.cancel(id);
+        });
+    }
+    /** Wait for a download that finishes (or finished since the last wait) and return it. */
+    async waitForDownload(timeoutMs = 30000) {
+        const tracker = this.downloads;
+        if (!tracker || !this.isActive)
+            throw this.notConnected();
+        const started = Date.now();
+        while (true) {
+            if (!this.isActive)
+                throw this.notConnected();
+            if (this.bidi && !this.bidiDownloadEvents)
+                tracker.scanFolder();
+            const d = tracker.take();
+            if (d) {
+                if (d.state === 'canceled')
+                    throw new Error(`The download of ${d.suggestedName} (${d.url}) was canceled`);
+                return { ...d, waitedMs: Date.now() - started };
+            }
+            if (Date.now() - started >= timeoutMs) {
+                const busy = tracker.inProgress();
+                throw new Error(`No download finished within ${timeoutMs}ms` + (busy.length
+                    ? `; still downloading: ${busy.map((b) => `${b.suggestedName}${b.totalBytes ? ` (${b.bytes ?? 0} of ${b.totalBytes} bytes)` : ''}`).join(', ')}`
+                    : ` (none started; downloads go to ${tracker.dir})`));
+            }
+            await new Promise((r) => setTimeout(r, 100));
+        }
     }
     // ---- Request routes (#45) ----
     routes = new RouteTable();
@@ -526,6 +619,14 @@ export class BrowserEngine {
         this.activeBrowser = browser;
         this.resolvedProfile = await ProfileManager.resolveProfile(browser, profile);
         const profileDir = this.resolvedProfile.path;
+        const downloadDir = path.resolve(options.downloadDir ?? defaultDownloadDir());
+        await fs.mkdir(downloadDir, { recursive: true });
+        this.downloads = new DownloadTracker(downloadDir);
+        this.downloads.snapshotFolder();
+        if (browser === 'firefox' || browser === 'zen') {
+            // profileDir is always btool's own clone or temp profile, never the user's live one.
+            await fs.appendFile(path.join(profileDir, 'user.js'), firefoxDownloadPrefs(downloadDir));
+        }
         const args = [];
         if (browser === 'firefox' || browser === 'zen') {
             if (headless)
@@ -666,6 +767,7 @@ export class BrowserEngine {
                 this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
             });
             this.bidi.on('browsingContext.userPromptOpened', (p) => this.onBiDiPrompt(p));
+            await this.watchBiDiDownloads();
             this.bidi.on('browsingContext.userPromptClosed', (p) => this.onDialogClosed(p?.context));
             this.bidi.on('browsingContext.contextDestroyed', (p) => {
                 if (p?.parent) {
@@ -715,6 +817,7 @@ export class BrowserEngine {
                 this.onTabOpened(id, p.targetInfo.openerId ?? null);
             });
             this.cdp.on('Target.targetDestroyed', (p) => this.onTabClosed(p?.targetId));
+            await this.watchCdpDownloads();
             await this.cdp.send('Target.setDiscoverTargets', { discover: true }, { browserLevel: true });
         }
     }
@@ -2006,6 +2109,8 @@ export class BrowserEngine {
         this.viewport = undefined;
         this.originalUserAgent = undefined;
         this.routes = new RouteTable();
+        this.downloads = null;
+        this.bidiDownloadEvents = false;
         this.bidiIntercept = null;
         this.bidiRouting = false;
         this.frameParent.clear();

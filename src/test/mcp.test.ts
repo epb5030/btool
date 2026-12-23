@@ -56,7 +56,7 @@ describe('MCP tools go through the backend', () => {
     const { backend, requests } = fakeBackend();
     const client = await connect(backend);
     await client.callTool({ name: 'browser_start', arguments: { browser: 'brave' } });
-    assert.deepStrictEqual(requests[0].payload, { browser: 'brave', headless: true, profile: undefined, port: undefined, restart: false });
+    assert.deepStrictEqual(requests[0].payload, { browser: 'brave', headless: true, profile: undefined, port: undefined, restart: false, downloadDir: undefined });
     await client.callTool({ name: 'browser_click', arguments: { target: '3', waitForMs: 5000 } });
     assert.deepStrictEqual(requests[1].payload, { selector: '3', waitForMs: 5000, button: undefined, clickCount: undefined, force: undefined, method: undefined });
     assert.strictEqual(requests[1].timeoutMs, 120000 + 5000, 'the round trip allows for the post-click wait');

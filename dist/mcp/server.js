@@ -43,9 +43,13 @@ export function createMcpServer(backend) {
             headless: z.boolean().default(true).describe('Whether to run headless'),
             profile: z.string().optional().describe('Profile name, or path to a profile directory (always cloned, never used in place)'),
             port: z.number().int().min(1).max(65535).optional().describe('Remote debugging port; omit to let the browser pick a free one'),
-            restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing')
+            restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing'),
+            downloadDir: z.string().optional().describe('Folder downloads are saved to (default ~/Downloads/btool; kept after browser_stop)')
         },
-        request: ({ browser, headless, profile, port, restart }) => ({ action: 'start', payload: { browser, headless, profile, port, restart } }),
+        request: ({ browser, headless, profile, port, restart, downloadDir }) => ({
+            action: 'start',
+            payload: { browser, headless, profile, port, restart, downloadDir: downloadDir === undefined ? undefined : path.resolve(downloadDir) }
+        }),
         result: (data, { browser }) => ({
             browser,
             port: data?.port,
@@ -388,21 +392,22 @@ export function createMcpServer(backend) {
     });
     register({
         name: 'browser_wait_for',
-        description: 'Wait for one condition: an element appears (selector), disappears (gone), text appears, the URL matches, or the network goes idle. Survives navigations.',
+        description: 'Wait for one condition: an element appears (selector), disappears (gone), text appears, the URL matches, the network goes idle, or a download finishes (download: returns its saved path). Survives navigations.',
         shape: {
             selector: z.string().optional().describe('Wait until an element matches this CSS selector or element ID'),
             gone: z.string().optional().describe('Wait until no element matches this CSS selector or element ID (e.g. a spinner)'),
             text: z.string().optional().describe('Wait until the page\'s visible text contains this'),
             url: z.string().optional().describe('Wait until the URL contains this, or matches it as /regex/flags'),
             networkIdleMs: z.number().int().min(0).optional().describe('Wait until no request has been in flight for this many ms'),
+            download: z.boolean().optional().describe('Wait until a download finishes (one that finished since the last such wait counts) and return its path, name and size'),
             timeoutMs: z.number().optional().default(30000).describe('Maximum time to wait in milliseconds')
         },
-        request: ({ selector, gone, text, url, networkIdleMs, timeoutMs }) => ({
+        request: ({ selector, gone, text, url, networkIdleMs, download, timeoutMs }) => ({
             action: 'wait-for',
-            payload: { selector, gone, text, url, networkIdleMs, timeout: timeoutMs },
+            payload: { selector, gone, text, url, networkIdleMs, download, timeout: timeoutMs },
             timeoutMs: (timeoutMs ?? 30000) + 30000
         }),
-        result: (data, args) => ({
+        result: (data, args) => data?.download ? { ...data.download, message: `Downloaded ${data.download.path}` } : ({
             condition: data?.condition,
             waitedMs: data?.waitedMs,
             ...(data?.url ? { url: data.url } : {}),

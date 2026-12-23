@@ -181,9 +181,9 @@ export class DaemonServer {
     try {
       switch (req.action) {
         case 'start': {
-          const { browser = 'zen', headless = true, profile, port, restart = false, viewport } = req.payload || {};
+          const { browser = 'zen', headless = true, profile, port, restart = false, viewport, downloadDir } = req.payload || {};
           const restarted = restart && this.engine.isActive;
-          await this.engine.launch({ browser, headless, profile, port, restart });
+          await this.engine.launch({ browser, headless, profile, port, restart, downloadDir });
           if (viewport) await this.engine.setViewport(viewport as Viewport);
           const actualPort = this.engine.debugPort;
           return { success: true, data: { browser, port: actualPort, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser} (debugging port ${actualPort})` } };
@@ -296,10 +296,11 @@ export class DaemonServer {
           return { success: true, data: res };
         }
         case 'status': {
-          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason, dialogs: this.engine.pendingDialogs(), dialogMode: this.engine.dialogSettings.mode } };
+          return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason, dialogs: this.engine.pendingDialogs(), dialogMode: this.engine.dialogSettings.mode, downloadDir: this.engine.downloadDir, downloads: this.engine.listDownloads().filter((d) => d.state === 'complete').length } };
         }
         case 'wait-for': {
-          const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
+          const { selector, gone, text, url, networkIdleMs, download, timeout = 30000 } = req.payload || {};
+          if (download) return { success: true, data: { condition: 'download', download: await this.engine.waitForDownload(timeout), waited: true } };
           const result = await this.engine.waitFor({ selector, gone, text, url, networkIdleMs }, timeout);
           return { success: true, data: { ...result, selector, waited: true } };
         }
