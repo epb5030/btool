@@ -37,3 +37,49 @@ jobs:
 
       - name: Smoke-test the CLI
         run: node dist/index.js --help
+
+  # #39: the automated smoke checklist against real browsers. Chromium stands in for Brave
+  # (same CDP path) and Firefox for Zen (same WebDriver BiDi path).
+  browser-smoke:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - browser: brave
+            engine: chrome
+          - browser: firefox
+            engine: firefox
+    name: browser-smoke (${{ matrix.browser }} via ${{ matrix.engine }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install Firefox
+        if: matrix.engine == 'firefox'
+        id: setup-firefox
+        uses: browser-actions/setup-firefox@v1
+        with:
+          firefox-version: latest
+
+      - name: Pick the browser binary
+        run: |
+          if [ "${{ matrix.engine }}" = firefox ]; then
+            bin="${{ steps.setup-firefox.outputs.firefox-path }}"
+          else
+            bin="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
+          fi
+          echo "BTOOL_BINARY=$bin" >> "$GITHUB_ENV"
+          "$bin" --version
+
+      - name: Smoke test
+        run: node scripts/smoke.mjs --browser ${{ matrix.browser }}

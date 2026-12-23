@@ -56,13 +56,33 @@ describe('MCP tools go through the backend', () => {
     const { backend, requests } = fakeBackend();
     const client = await connect(backend);
     await client.callTool({ name: 'browser_start', arguments: { browser: 'brave' } });
-    assert.deepStrictEqual(requests[0].payload, { browser: 'brave', headless: true, profile: undefined, port: undefined, restart: false });
+    assert.deepStrictEqual(requests[0].payload, { browser: 'brave', headless: true, profile: undefined, port: undefined, restart: false, downloadDir: undefined, binary: undefined });
     await client.callTool({ name: 'browser_click', arguments: { target: '3', waitForMs: 5000 } });
     assert.deepStrictEqual(requests[1].payload, { selector: '3', waitForMs: 5000, button: undefined, clickCount: undefined, force: undefined, method: undefined });
     assert.strictEqual(requests[1].timeoutMs, 120000 + 5000, 'the round trip allows for the post-click wait');
     await client.callTool({ name: 'browser_cookies_save', arguments: { path: 'c.json' } });
     // Relative paths are resolved in the MCP server's cwd, not the shared daemon's.
     assert.deepStrictEqual(requests[2], { action: 'cookies-save', payload: { path: path.resolve('c.json') }, timeoutMs: 120000 });
+  });
+
+  test('browser_start sends this process\'s BTOOL_BINARY and BTOOL_DOWNLOADS, not the daemon\'s', async () => {
+    const saved = { bin: process.env.BTOOL_BINARY, dl: process.env.BTOOL_DOWNLOADS };
+    process.env.BTOOL_BINARY = '/opt/ff/firefox';
+    process.env.BTOOL_DOWNLOADS = 'dl-here';
+    try {
+      const { backend, requests } = fakeBackend();
+      const client = await connect(backend);
+      await client.callTool({ name: 'browser_start', arguments: { browser: 'zen' } });
+      assert.strictEqual(requests[0].payload.binary, '/opt/ff/firefox');
+      assert.strictEqual(requests[0].payload.downloadDir, path.resolve('dl-here'));
+      await client.callTool({ name: 'browser_start', arguments: { browser: 'zen', downloadDir: 'mine' } });
+      assert.strictEqual(requests[1].payload.downloadDir, path.resolve('mine'), 'an explicit downloadDir wins');
+    } finally {
+      for (const [k, v] of [['BTOOL_BINARY', saved.bin], ['BTOOL_DOWNLOADS', saved.dl]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   test('system_exec defaults cwd to the MCP server\'s and has no round-trip timeout', async () => {

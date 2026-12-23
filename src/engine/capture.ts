@@ -24,6 +24,8 @@ export interface NetworkEvent {
   /** Wall-clock start, ms since the epoch. */
   timestamp: number;
   durationMs?: number;
+  /** Handled by a route (#45): "blocked" or "mocked", with the route id. */
+  route?: string;
 }
 
 export const MAX_ENTRIES = 500;
@@ -64,6 +66,7 @@ export class Capture {
     this.open.clear();
     this.openContext.clear();
     this.cdpStart.clear();
+    this.routedEarly.clear();
   }
 
   static isError(l: LogEntry): boolean {
@@ -139,7 +142,29 @@ export class Capture {
     if (this.logs.length > MAX_ENTRIES) this.logs.shift();
   }
 
+  /** Routes that handled a request before its start event arrived, by key. */
+  private routedEarly = new Map<string, string>();
+
+  /**
+   * Note that a route handled this request: CDP key = the Network requestId (Fetch's
+   * networkId); BiDi key = `${request}:${redirectCount}`, as onBiDi builds it.
+   */
+  markRouted(key: string, route: string): void {
+    const ev = this.open.get(key);
+    if (ev) {
+      ev.route = route;
+      return;
+    }
+    if (this.routedEarly.size > MAX_ENTRIES) this.routedEarly.clear();
+    this.routedEarly.set(key, route);
+  }
+
   private startRequest(key: string, ev: NetworkEvent): void {
+    const routed = this.routedEarly.get(key);
+    if (routed) {
+      ev.route = routed;
+      this.routedEarly.delete(key);
+    }
     this.open.set(key, ev);
     this.network.push(ev);
     if (this.network.length > MAX_ENTRIES) {

@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import type { DaemonRequest } from '../daemon/server.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
+import { parseViewport } from '../engine/browser.js';
 import { Backend, DaemonBackend, InProcessBackend } from './backend.js';
 
 type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
@@ -39,6 +40,10 @@ export function createMcpServer(backend: Backend): McpServer {
         if (!res.success) {
           return { content: [json({ action: spec.name, success: false, error: res.error })], isError: true };
         }
+        if (res.dialog) {
+          // The action opened a dialog that is left open (dialog mode manual): it can't finish until answered.
+          return { content: [json({ action: spec.name, success: true, dialog: res.dialog, message: `The page opened a ${res.dialog.type} dialog ${JSON.stringify(res.dialog.message)} and is waiting: answer it with browser_dialog (accept or dismiss)` })] };
+        }
         const shaped = spec.result ? spec.result(res.data, args) : {};
         if (Array.isArray(shaped)) return { content: shaped };
         return { content: [json({ action: spec.name, success: true, ...shaped })] };
@@ -57,9 +62,19 @@ export function createMcpServer(backend: Backend): McpServer {
       headless: z.boolean().default(true).describe('Whether to run headless'),
       profile: z.string().optional().describe('Profile name, or path to a profile directory (always cloned, never used in place)'),
       port: z.number().int().min(1).max(65535).optional().describe('Remote debugging port; omit to let the browser pick a free one'),
-      restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing')
+      restart: z.boolean().optional().default(false).describe('If a browser is already running, close it and start a new one instead of failing'),
+      downloadDir: z.string().optional().describe('Folder downloads are saved to (default ~/Downloads/btool; kept after browser_stop)')
     },
-    request: ({ browser, headless, profile, port, restart }) => ({ action: 'start', payload: { browser, headless, profile, port, restart } }),
+    request: ({ browser, headless, profile, port, restart, downloadDir }) => ({
+      action: 'start',
+      payload: {
+        browser, headless, profile, port, restart,
+        downloadDir: downloadDir !== undefined ? path.resolve(downloadDir)
+          : process.env.BTOOL_DOWNLOADS ? path.resolve(process.env.BTOOL_DOWNLOADS) : undefined,
+        // This MCP server's environment, not the daemon's (which may be older).
+        binary: process.env.BTOOL_BINARY || undefined
+      }
+    }),
     result: (data, { browser }) => ({
       browser,
       port: data?.port,
@@ -137,6 +152,89 @@ export function createMcpServer(backend: Backend): McpServer {
       timeoutMs: DEFAULT_DAEMON_TIMEOUT_MS + (waitForMs ?? 0)
     }),
     result: (_data, { target, waitForMs }) => ({ target, waitForMs, message: `Clicked ${target}` })
+  });
+
+  register({
+    name: 'browser_route',
+    description: 'Block requests, or answer them with a made-up response, by URL pattern (a substring, a glob with *, or /regex/). Routes apply to every tab until removed or browser_stop; the newest matching route wins. Routed requests are marked in browser_get_network.',
+    shape: {
+      action: z.enum(['block', 'mock', 'list', 'remove']).describe('add a block or mock route, list them, or remove one (by id or pattern) or all'),
+      pattern: z.string().optional().describe('block/mock: URL pattern. remove: pattern or id (omit to remove all)'),
+      method: z.string().optional().describe('Only this HTTP method'),
+      status: z.number().int().min(100).max(599).optional().describe('mock: status (default 200)'),
+      body: z.string().optional().describe('mock: response body'),
+      contentType: z.string().optional().describe('mock: Content-Type (default: JSON or text, guessed from the body)'),
+      headers: z.record(z.string(), z.string()).optional().describe('mock: extra response headers')
+    },
+    request: ({ action, pattern, method, status, body, contentType, headers }) => {
+      if (action === 'list') return { action: 'route', payload: { op: 'list' } };
+      if (action === 'remove') return { action: 'route', payload: { op: 'remove', ref: pattern } };
+      if (!pattern) throw new Error(`action "${action}" needs a pattern`);
+      return { action: 'route', payload: { op: 'add', route: { action, pattern, method, status, body, contentType, headers } } };
+    },
+    result: (data) => data
+  });
+
+  register({
+    name: 'browser_upload',
+    description: 'Set the files of an <input type=file> (the file picker itself cannot be automated). The page gets input and change events as if the user chose them.',
+    shape: {
+      target: z.string().describe('CSS selector or numeric ID from browser_elements'),
+      files: z.array(z.string()).min(1).describe('Paths of the files; more than one needs a multiple input')
+    },
+    request: ({ target, files }) => ({ action: 'upload', payload: { selector: target, files: files.map((f: string) => path.resolve(f)) } }),
+    result: (data) => data
+  });
+
+  register({
+    name: 'browser_pdf',
+    description: 'Save the current page as a PDF file and return its path (not the bytes). Brave must be headless.',
+    shape: {
+      path: z.string().optional().describe('File to write. Default: a temp file removed by browser_stop'),
+      format: z.enum(['A4', 'A3', 'A5', 'Letter', 'Legal', 'Tabloid']).optional().default('Letter'),
+      landscape: z.boolean().optional().default(false),
+      printBackground: z.boolean().optional().default(false).describe('Include background colours and images')
+    },
+    request: ({ path: file, format, landscape, printBackground }) => ({
+      action: 'pdf',
+      payload: { path: file === undefined ? undefined : path.resolve(file), format, landscape, printBackground }
+    }),
+    result: (data) => ({ ...data, message: `PDF saved to ${data?.path}${data?.temporary ? ' (temporary: removed by browser_stop; pass path to keep it)' : ''}` })
+  });
+
+  register({
+    name: 'browser_viewport',
+    description: 'Emulate a screen size for every tab (also ones opened later), or read the current one. preset mobile/tablet also emulate touch and a mobile user agent on Brave; Zen/Firefox emulate size and pixel ratio only. With no arguments, returns what the page sees.',
+    shape: {
+      preset: z.enum(['mobile', 'tablet', 'desktop', 'reset']).optional().describe('A preset, or reset to the window size'),
+      width: z.number().int().min(50).max(10000).optional().describe('CSS pixels (with height)'),
+      height: z.number().int().min(50).max(10000).optional(),
+      deviceScaleFactor: z.number().gt(0).max(10).optional().describe('Device pixel ratio (default 1, or the preset\'s)'),
+      mobile: z.boolean().optional().describe('With width/height: touch, mobile user agent and meta viewport (Brave)')
+    },
+    request: ({ preset, width, height, deviceScaleFactor, mobile }) => {
+      if (preset && (width !== undefined || height !== undefined)) throw new Error('Give either preset or width and height, not both');
+      if ((width === undefined) !== (height === undefined)) throw new Error('Give both width and height');
+      if (preset) return { action: 'viewport', payload: { viewport: parseViewport(preset, deviceScaleFactor) ?? null } };
+      if (width !== undefined) return { action: 'viewport', payload: { viewport: { width, height, deviceScaleFactor: deviceScaleFactor ?? 1, mobile: Boolean(mobile) } } };
+      return { action: 'viewport', payload: {} };
+    },
+    result: (data) => data
+  });
+
+  register({
+    name: 'browser_dialog',
+    description: 'Page dialogs (alert, confirm, prompt, beforeunload). By default they are answered at once (alert/beforeunload accepted, confirm/prompt dismissed) and logged. action "mode" changes that: accept or dismiss every dialog, or manual to leave them open; an open dialog blocks its tab until answered with accept or dismiss.',
+    shape: {
+      action: z.enum(['list', 'accept', 'dismiss', 'mode']).default('list').describe('list open dialogs, answer the current tab\'s (else the newest), or set the mode'),
+      text: z.string().optional().describe('accept: text to enter in a prompt. mode accept: text every prompt gets'),
+      mode: z.enum(['default', 'accept', 'dismiss', 'manual']).optional().describe('For action "mode"')
+    },
+    request: ({ action, text, mode }) => {
+      if (action === 'mode' && !mode) throw new Error('action "mode" needs mode: default, accept, dismiss or manual');
+      return { action: 'dialog', payload: { op: action, text, mode } };
+    },
+    result: (data) => data
   });
 
   register({
@@ -341,21 +439,22 @@ export function createMcpServer(backend: Backend): McpServer {
 
   register({
     name: 'browser_wait_for',
-    description: 'Wait for one condition: an element appears (selector), disappears (gone), text appears, the URL matches, or the network goes idle. Survives navigations.',
+    description: 'Wait for one condition: an element appears (selector), disappears (gone), text appears, the URL matches, the network goes idle, or a download finishes (download: returns its saved path). Survives navigations.',
     shape: {
       selector: z.string().optional().describe('Wait until an element matches this CSS selector or element ID'),
       gone: z.string().optional().describe('Wait until no element matches this CSS selector or element ID (e.g. a spinner)'),
       text: z.string().optional().describe('Wait until the page\'s visible text contains this'),
       url: z.string().optional().describe('Wait until the URL contains this, or matches it as /regex/flags'),
       networkIdleMs: z.number().int().min(0).optional().describe('Wait until no request has been in flight for this many ms'),
+      download: z.boolean().optional().describe('Wait until a download finishes (one that finished since the last such wait counts) and return its path, name and size'),
       timeoutMs: z.number().optional().default(30000).describe('Maximum time to wait in milliseconds')
     },
-    request: ({ selector, gone, text, url, networkIdleMs, timeoutMs }) => ({
+    request: ({ selector, gone, text, url, networkIdleMs, download, timeoutMs }) => ({
       action: 'wait-for',
-      payload: { selector, gone, text, url, networkIdleMs, timeout: timeoutMs },
+      payload: { selector, gone, text, url, networkIdleMs, download, timeout: timeoutMs },
       timeoutMs: (timeoutMs ?? 30000) + 30000
     }),
-    result: (data, args) => ({
+    result: (data, args) => data?.download ? { ...data.download, message: `Downloaded ${data.download.path}` } : ({
       condition: data?.condition,
       waitedMs: data?.waitedMs,
       ...(data?.url ? { url: data.url } : {}),

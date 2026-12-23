@@ -102,7 +102,8 @@ describe('ShellRunner', () => {
 describe('daemon request handling', () => {
   function serverWithEngine(engine: Record<string, any>) {
     const server = new DaemonServer();
-    (server as any).engine = engine;
+    // No dialog open, none opening.
+    (server as any).engine = { blockingDialog: () => undefined, nextDialog: () => ({ promise: new Promise(() => {}), cancel() {} }), ...engine };
     return (req: any) => server.handle(req);
   }
 
@@ -141,5 +142,14 @@ describe('daemon request handling', () => {
     const handle = serverWithEngine({});
     const res = await handle({ action: 'exec', payload: { command: 'sleep 10', timeoutMs: 200 } });
     assert.strictEqual(res.data.exitCode, 124);
+  });
+});
+
+describe('browser binary override (#39)', () => {
+  test('an explicit binary must be executable; none means the usual lookup', async () => {
+    const { BrowserEngine } = await import('../../dist/engine/browser.js');
+    assert.strictEqual(BrowserEngine.binaryFor('brave', process.execPath), process.execPath);
+    assert.throws(() => BrowserEngine.binaryFor('brave', '/no/such/browser'), /\/no\/such\/browser \(from --binary or BTOOL_BINARY\) is not an executable/);
+    assert.throws(() => BrowserEngine.binaryFor('opera' as any, process.execPath), /Unknown browser 'opera'/);
   });
 });

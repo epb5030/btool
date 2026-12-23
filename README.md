@@ -103,7 +103,43 @@ btool exec "uname -a"
 btool eval "document.body.innerText" | grep -i "documentation"
 ```
 
-### 7. Stop Session
+### 7. Dialogs, Devices, PDFs, Uploads, Downloads and Mocks
+```bash
+# Answer dialogs yourself instead of the default (alerts accepted, confirms dismissed)
+btool dialog auto off
+btool dialog accept "my answer"
+
+# Emulate a phone, or an exact size
+btool viewport mobile
+btool viewport 1280x800 --scale 2
+
+# Save the page as a PDF
+btool pdf -o page.pdf --format A4
+
+# Choose files for an <input type=file>
+btool upload "#avatar" ./me.png
+
+# Downloads go to ~/Downloads/btool (or start --downloads <dir>)
+btool click "#export" && btool wait --download
+
+# Block trackers and mock an API
+btool block "*/analytics/*"
+btool mock "*/api/user" --body-file fixtures/user.json
+btool routes
+btool unroute --all
+```
+
+### 8. Testing Against Another Browser Build
+```bash
+# Point zen at a Firefox build, or brave at Chromium
+btool start --browser brave --binary /usr/bin/chromium
+BTOOL_BINARY=/opt/firefox/firefox btool start --browser zen
+
+# The automated smoke test against real browsers
+npm run build && npm run smoke -- --browser brave
+```
+
+### 9. Stop Session
 ```bash
 btool stop
 ```
@@ -136,5 +172,14 @@ Configured in `~/.gemini/config/mcp_config.json`:
 - `browser_evaluate`: Run JavaScript expression
 - `browser_get_logs`: Fetch console logs and errors
 - `browser_get_network`: Fetch recent HTTP requests/responses
+- `browser_hover`, `browser_type`, `browser_press`, `browser_select`, `browser_scroll`: Real input
+- `browser_wait_for`: Wait for an element, text, URL, network idle, or a finished download
+- `browser_tabs`: List and switch tabs and popups
+- `browser_cookies_get`, `browser_cookies_save`, `browser_cookies_load`: Cookies across every site
+- `browser_dialog`: List, accept or dismiss alert/confirm/prompt dialogs, or set how they're answered
+- `browser_viewport`: Emulate a screen size, pixel ratio, or a phone/tablet
+- `browser_pdf`: Save the page as a PDF
+- `browser_upload`: Set the files of a file input
+- `browser_route`: Block requests, or answer them with a mocked response
 - `system_exec`: Execute shell commands
 - `browser_stop`: Close browser session

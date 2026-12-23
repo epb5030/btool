@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
 import * as fs from 'node:fs/promises';
-import { accessSync, constants as fsConstants, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, renameSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import { BiDiClient } from '../protocols/bidi/client.js';
 import { CDPClient } from '../protocols/cdp/client.js';
 import { ProfileManager } from './profile.js';
 import { Capture } from './capture.js';
 import { withDeepDom } from './dom.js';
+import { RouteTable, mockResponse } from './routes.js';
+import { DownloadTracker, defaultDownloadDir, firefoxDownloadPrefs, uniquePath } from './downloads.js';
 import { fromBiDiCookie, fromCdpCookie, normalizeCookie, toBiDiCookie, toCdpCookie } from './cookies.js';
 import { A11Y_SCRIPT, formatA11y } from './a11y.js';
 import { bidiChord, bidiClick, bidiHover, bidiType, bidiWheel, cdpChord, cdpClick, cdpHover, cdpType, cdpWheel } from './input.js';
@@ -81,6 +83,41 @@ function resolveOnPath(name) {
 /** A wait that can't succeed by retrying (e.g. an invalid selector). */
 class WaitAbort extends Error {
 }
+export const VIEWPORT_PRESETS = {
+    mobile: { width: 390, height: 844, deviceScaleFactor: 3, mobile: true },
+    tablet: { width: 820, height: 1180, deviceScaleFactor: 2, mobile: true },
+    desktop: { width: 1280, height: 800, deviceScaleFactor: 1 }
+};
+/** "1280x800", a preset name, or "reset" (undefined). */
+export function parseViewport(spec, scale) {
+    const s = spec.trim().toLowerCase();
+    if (s === 'reset')
+        return undefined;
+    if (scale !== undefined && !(scale > 0 && scale <= 10))
+        throw new Error(`Bad scale ${scale}: use a number above 0, up to 10`);
+    const preset = VIEWPORT_PRESETS[s];
+    if (preset)
+        return scale === undefined ? { ...preset } : { ...preset, deviceScaleFactor: scale };
+    const m = /^(\d{2,5})\s*[x×]\s*(\d{2,5})$/.exec(s);
+    if (!m)
+        throw new Error(`Bad viewport '${spec}': use WIDTHxHEIGHT (e.g. 1280x800), ${Object.keys(VIEWPORT_PRESETS).join(', ')} or reset`);
+    const width = Number(m[1]);
+    const height = Number(m[2]);
+    if (width < 50 || height < 50 || width > 10000 || height > 10000)
+        throw new Error(`Viewport ${width}x${height} is out of range (50 to 10000)`);
+    return { width, height, deviceScaleFactor: scale ?? 1 };
+}
+const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+/** Paper sizes in inches (CDP); BiDi takes centimetres. */
+export const PAPER_FORMATS = {
+    a4: { width: 8.27, height: 11.69 },
+    a3: { width: 11.69, height: 16.54 },
+    a5: { width: 5.83, height: 8.27 },
+    letter: { width: 8.5, height: 11 },
+    legal: { width: 8.5, height: 14 },
+    tabloid: { width: 11, height: 17 }
+};
+export const DIALOG_MODES = ['default', 'accept', 'dismiss', 'manual'];
 /** A numeric target is a btool element ID from `elements`; anything else is a CSS selector. */
 export function toSelector(target) {
     const t = target.trim();
@@ -119,6 +156,17 @@ export class BrowserEngine {
         firefox: ['/usr/bin/firefox', 'firefox'],
         brave: ['/usr/bin/brave-browser', '/usr/bin/brave', 'brave-browser', 'brave', '/opt/brave.com/brave/brave-browser']
     };
+    /** An explicit binary (checked), else the usual one for the browser. */
+    static binaryFor(type, override) {
+        if (!override)
+            return BrowserEngine.findBinary(type);
+        if (!BrowserEngine.BINARY_CANDIDATES[type])
+            BrowserEngine.findBinary(type); // throws: unknown browser
+        const resolved = path.isAbsolute(override) || override.includes('/') ? (isExecutable(path.resolve(override)) ? path.resolve(override) : null) : resolveOnPath(override);
+        if (!resolved)
+            throw new Error(`The browser binary ${override} (from --binary or BTOOL_BINARY) is not an executable file`);
+        return resolved;
+    }
     static findBinary(type) {
         const candidates = BrowserEngine.BINARY_CANDIDATES[type];
         if (!candidates) {
@@ -149,21 +197,396 @@ export class BrowserEngine {
     static acceptsDialog(kind) {
         return kind === 'alert' || kind === 'beforeunload';
     }
+    // ---- Downloads (#44) ----
+    downloads = null;
+    /** BiDi: whether the browser reports finished downloads (browsingContext.downloadEnd). */
+    bidiDownloadEvents = false;
+    get downloadDir() {
+        return this.downloads?.dir;
+    }
+    listDownloads() {
+        return this.downloads?.all() ?? [];
+    }
+    /**
+     * Brave: save each download under a temporary GUID name, then rename it to the suggested
+     * name (made unique) when done, so the saved path is known and nothing is overwritten.
+     */
+    async watchCdpDownloads() {
+        const cdp = this.cdp;
+        const tracker = this.downloads;
+        cdp.on('Browser.downloadWillBegin', (p) => tracker.begin(p.guid, p.url ?? '', p.suggestedFilename ?? ''));
+        cdp.on('Browser.downloadProgress', (p) => {
+            if (p.state === 'inProgress')
+                tracker.progress(p.guid, p.receivedBytes, p.totalBytes);
+            else if (p.state === 'canceled')
+                tracker.cancel(p.guid);
+            else if (p.state === 'completed') {
+                const name = tracker.all().find((d) => d.id === p.guid)?.suggestedName ?? 'download';
+                const from = path.join(tracker.dir, p.guid);
+                // Pick the name and take it in one step: with an async rename, two downloads of the
+                // same name finishing together both chose the same free name, and one overwrote the other.
+                const to = uniquePath(tracker.dir, name);
+                try {
+                    renameSync(from, to);
+                    tracker.complete(p.guid, to);
+                }
+                catch {
+                    tracker.complete(p.guid, from);
+                }
+            }
+        });
+        await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: tracker.dir, eventsEnabled: true }, { browserLevel: true });
+    }
+    /**
+     * Zen/Firefox: the profile prefs already point downloads at the folder. Newer builds also
+     * take browser.setDownloadBehavior and report downloadEnd with the saved path; older ones
+     * are watched through the folder instead.
+     */
+    async watchBiDiDownloads() {
+        const bidi = this.bidi;
+        const tracker = this.downloads;
+        try {
+            await bidi.send('browser.setDownloadBehavior', { downloadBehavior: { type: 'allowed', destinationFolder: tracker.dir } });
+        }
+        catch {
+            // older build: the prefs do it
+        }
+        for (const event of ['browsingContext.downloadWillBegin', 'browsingContext.downloadEnd']) {
+            try {
+                await bidi.send('session.subscribe', { events: [event] });
+                if (event === 'browsingContext.downloadEnd')
+                    this.bidiDownloadEvents = true;
+            }
+            catch {
+                // not supported by this build
+            }
+        }
+        bidi.on('browsingContext.downloadWillBegin', (p) => tracker.begin(p.navigation ?? p.url, p.url ?? '', p.suggestedFilename ?? ''));
+        bidi.on('browsingContext.downloadEnd', (p) => {
+            const id = p.navigation ?? p.url;
+            if (p.status === 'complete' && p.filepath)
+                tracker.complete(id, p.filepath);
+            else if (p.status === 'canceled')
+                tracker.cancel(id);
+        });
+    }
+    /** Wait for a download that finishes (or finished since the last wait) and return it. */
+    async waitForDownload(timeoutMs = 30000) {
+        const tracker = this.downloads;
+        if (!tracker || !this.isActive)
+            throw this.notConnected();
+        const started = Date.now();
+        while (true) {
+            if (!this.isActive)
+                throw this.notConnected();
+            if (this.bidi && !this.bidiDownloadEvents)
+                tracker.scanFolder();
+            const d = tracker.take();
+            if (d) {
+                if (d.state === 'canceled')
+                    throw new Error(`The download of ${d.suggestedName} (${d.url}) was canceled`);
+                return { ...d, waitedMs: Date.now() - started };
+            }
+            if (Date.now() - started >= timeoutMs) {
+                const busy = tracker.inProgress();
+                throw new Error(`No download finished within ${timeoutMs}ms` + (busy.length
+                    ? `; still downloading: ${busy.map((b) => `${b.suggestedName}${b.totalBytes ? ` (${b.bytes ?? 0} of ${b.totalBytes} bytes)` : ''}`).join(', ')}`
+                    : ` (none started; downloads go to ${tracker.dir})`));
+            }
+            await new Promise((r) => setTimeout(r, 100));
+        }
+    }
+    // ---- Request routes (#45) ----
+    routes = new RouteTable();
+    /** BiDi: the intercept id while routes exist. */
+    bidiIntercept = null;
+    bidiRouting = false;
+    async addRoute(spec) {
+        if (!this.bidi && !this.cdp)
+            throw this.notConnected();
+        const route = this.routes.add(spec);
+        try {
+            await this.syncInterception();
+        }
+        catch (err) {
+            this.routes.remove(route.id);
+            throw err;
+        }
+        return route;
+    }
+    async removeRoutes(ref) {
+        const removed = this.routes.remove(ref);
+        if (this.bidi || this.cdp)
+            await this.syncInterception();
+        return removed;
+    }
+    listRoutes() {
+        return this.routes.list();
+    }
+    /** Intercept requests only while there is a route: interception slows every request down. */
+    async syncInterception() {
+        const on = this.routes.size > 0;
+        if (this.bidi) {
+            if (on && !this.bidiIntercept) {
+                if (!this.bidiRouting) {
+                    this.bidiRouting = true;
+                    this.bidi.on('network.beforeRequestSent', (p) => this.onBiDiRequest(p));
+                }
+                const res = await this.bidi.send('network.addIntercept', { phases: ['beforeRequestSent'] });
+                this.bidiIntercept = res?.intercept ?? null;
+            }
+            else if (!on && this.bidiIntercept) {
+                const intercept = this.bidiIntercept;
+                this.bidiIntercept = null;
+                await this.bidi.send('network.removeIntercept', { intercept });
+            }
+            return;
+        }
+        for (const sessionId of this.cdpSessions.values())
+            await this.syncCdpFetch(sessionId);
+        for (const [targetId, attached] of this.cdpAttached) {
+            if (this.cdpSessions.has(targetId))
+                continue;
+            const sessionId = await attached.catch(() => null);
+            if (sessionId)
+                await this.syncCdpFetch(sessionId);
+        }
+    }
+    async syncCdpFetch(sessionId) {
+        if (this.routes.size > 0) {
+            await this.cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] }, { sessionId });
+        }
+        else {
+            await this.cdp.send('Fetch.disable', {}, { sessionId }).catch(() => { });
+        }
+    }
+    /** Fetch.requestPaused, from any tab: block, mock or let it through. */
+    onCdpRequestPaused(p, sessionId) {
+        const cdp = this.cdp;
+        if (!cdp)
+            return;
+        const route = this.routes.match(p?.request?.url ?? '', p?.request?.method);
+        const opts = { sessionId };
+        if (!route) {
+            cdp.send('Fetch.continueRequest', { requestId: p.requestId }, opts).catch(() => { });
+            return;
+        }
+        if (p.networkId)
+            this.capture.markRouted(p.networkId, `${route.action === 'block' ? 'blocked' : 'mocked'} by route ${route.id}`);
+        if (route.action === 'block') {
+            cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }, opts).catch(() => { });
+            return;
+        }
+        const res = mockResponse(route);
+        cdp.send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: res.status, responseHeaders: res.headers, body: res.bodyBase64 }, opts).catch(() => { });
+    }
+    /** network.beforeRequestSent for an intercepted request: block, mock or let it through. */
+    onBiDiRequest(p) {
+        const bidi = this.bidi;
+        if (!bidi || !p?.isBlocked)
+            return;
+        const request = p.request?.request;
+        const route = this.routes.match(p.request?.url ?? '', p.request?.method);
+        if (!route) {
+            bidi.send('network.continueRequest', { request }).catch(() => { });
+            return;
+        }
+        this.capture.markRouted(`${request}:${p.redirectCount ?? 0}`, `${route.action === 'block' ? 'blocked' : 'mocked'} by route ${route.id}`);
+        if (route.action === 'block') {
+            bidi.send('network.failRequest', { request }).catch(() => { });
+            return;
+        }
+        const res = mockResponse(route);
+        bidi.send('network.provideResponse', {
+            request,
+            statusCode: res.status,
+            reasonPhrase: res.status === 200 ? 'OK' : '',
+            headers: res.headers.map((h) => ({ name: h.name, value: { type: 'string', value: h.value } })),
+            body: { type: 'base64', value: res.bodyBase64 }
+        }).catch(() => { });
+    }
+    // ---- Viewport (#42) ----
+    viewport;
+    get viewportSetting() {
+        return this.viewport ? { ...this.viewport } : undefined;
+    }
+    /** What the page sees: its window size and pixel ratio. */
+    async measureViewport() {
+        return this.evaluate('({ width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, touch: navigator.maxTouchPoints > 0, userAgent: navigator.userAgent })');
+    }
+    /**
+     * Emulate a screen size for every tab, the ones opened later included (undefined resets).
+     * Brave: Emulation.setDeviceMetricsOverride, plus touch and a mobile user agent with
+     * `mobile`. Zen/Firefox: browsingContext.setViewport, size and pixel ratio only.
+     */
+    async setViewport(viewport) {
+        if (!this.bidi && !this.cdp)
+            throw this.notConnected();
+        this.viewport = viewport ? { deviceScaleFactor: 1, ...viewport } : undefined;
+        if (this.bidi) {
+            for (const context of [...this.tabOrder]) {
+                try {
+                    await this.applyBiDiViewport(context);
+                }
+                catch (err) {
+                    // A context that closed without telling us (e.g. the one Firefox makes to print a
+                    // PDF): forget it rather than fail. The current tab failing is a real error.
+                    if (context === this.currentContextId || !/no such frame/i.test(String(err?.message)))
+                        throw err;
+                    this.onTabClosed(context);
+                }
+            }
+            return { applied: this.viewportSetting, mobileEmulated: false };
+        }
+        for (const [, sessionId] of this.cdpSessions)
+            await this.applyCdpViewport(sessionId);
+        return { applied: this.viewportSetting, mobileEmulated: Boolean(this.viewport?.mobile) };
+    }
+    async applyBiDiViewport(context) {
+        const v = this.viewport;
+        await this.bidi.send('browsingContext.setViewport', {
+            context,
+            viewport: v ? { width: v.width, height: v.height } : null,
+            devicePixelRatio: v ? v.deviceScaleFactor ?? 1 : null
+        });
+    }
+    originalUserAgent;
+    async applyCdpViewport(sessionId) {
+        const cdp = this.cdp;
+        const v = this.viewport;
+        if (!v) {
+            await cdp.send('Emulation.clearDeviceMetricsOverride', {}, { sessionId });
+            await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }, { sessionId });
+            if (this.originalUserAgent)
+                await cdp.send('Emulation.setUserAgentOverride', { userAgent: this.originalUserAgent }, { sessionId });
+            return;
+        }
+        await cdp.send('Emulation.setDeviceMetricsOverride', {
+            width: v.width,
+            height: v.height,
+            deviceScaleFactor: v.deviceScaleFactor ?? 1,
+            mobile: Boolean(v.mobile)
+        }, { sessionId });
+        await cdp.send('Emulation.setTouchEmulationEnabled', v.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, { sessionId });
+        if (v.mobile || this.originalUserAgent) {
+            if (!this.originalUserAgent) {
+                const version = await cdp.send('Browser.getVersion', {}, { browserLevel: true });
+                this.originalUserAgent = String(version?.userAgent ?? '');
+            }
+            await cdp.send('Emulation.setUserAgentOverride', { userAgent: v.mobile ? MOBILE_USER_AGENT : this.originalUserAgent }, { sessionId });
+        }
+    }
+    // ---- Dialogs (#34, #40) ----
+    dialogMode = 'default';
+    dialogPromptText;
+    pending = [];
+    dialogWaiters = [];
+    dialogSeq = 0;
+    /**
+     * default: alert/beforeunload accepted, confirm/prompt dismissed. accept / dismiss: every
+     * dialog (a prompt gets `promptText`, else its default). manual: left open for
+     * answerDialog(); until then commands on that tab are refused instead of hanging.
+     */
+    setDialogMode(mode, promptText) {
+        if (!DIALOG_MODES.includes(mode))
+            throw new Error(`Unknown dialog mode '${mode}': use ${DIALOG_MODES.join(', ')}`);
+        this.dialogMode = mode;
+        this.dialogPromptText = promptText;
+    }
+    get dialogSettings() {
+        return this.dialogPromptText === undefined ? { mode: this.dialogMode } : { mode: this.dialogMode, promptText: this.dialogPromptText };
+    }
+    /** Dialogs left open (manual mode), oldest first. */
+    pendingDialogs() {
+        return this.pending.map(({ answer, ...d }) => ({ ...d, current: this.isCurrentTab(d.tab) }));
+    }
+    /** The open dialog that blocks the current tab, if any. */
+    blockingDialog() {
+        return this.pendingDialogs().find((d) => d.current);
+    }
+    /** Resolves when a dialog is left open in the current tab (manual mode). */
+    nextDialog() {
+        let waiter = () => { };
+        const promise = new Promise((resolve) => { waiter = resolve; });
+        this.dialogWaiters.push(waiter);
+        return { promise, cancel: () => { this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter); } };
+    }
+    /** Answer an open dialog: the current tab's, else the newest. */
+    async answerDialog(accept, text) {
+        if (this.pending.length === 0)
+            throw new Error('No dialog is open');
+        const d = this.pending.find((x) => this.isCurrentTab(x.tab)) ?? this.pending[this.pending.length - 1];
+        await d.answer(accept, text);
+        this.pending = this.pending.filter((x) => x !== d);
+        this.capture.onDialog(d.type, d.message, `${accept ? 'accepted' : 'dismissed'} by hand${accept && text !== undefined ? ` with ${JSON.stringify(text)}` : ''}`);
+        const { answer, ...info } = d;
+        return info;
+    }
+    isCurrentTab(tab) {
+        if (!tab)
+            return false;
+        if (this.bidi)
+            return this.topContext(tab) === this.currentContextId;
+        return tab === this.cdp?.targetId;
+    }
+    onDialogOpened(raw, tab, answer) {
+        const type = raw?.type ?? 'alert';
+        const message = raw?.message ?? '';
+        if (this.dialogMode === 'manual') {
+            const d = { id: ++this.dialogSeq, type, message, opened: Date.now() };
+            if (tab)
+                d.tab = tab;
+            if (raw.defaultPrompt)
+                d.defaultPrompt = raw.defaultPrompt;
+            if (raw.url)
+                d.url = raw.url;
+            this.pending.push({ ...d, answer });
+            this.capture.onDialog(type, message, 'left open', raw.url);
+            if (this.isCurrentTab(tab)) {
+                const waiters = this.dialogWaiters;
+                this.dialogWaiters = [];
+                for (const w of waiters)
+                    w({ ...d, current: true });
+            }
+            return;
+        }
+        const accept = this.dialogMode === 'accept' || (this.dialogMode === 'default' && BrowserEngine.acceptsDialog(type));
+        const text = accept && type === 'prompt' ? (this.dialogPromptText ?? raw.defaultPrompt) : undefined;
+        this.capture.onDialog(type, message, accept ? (text !== undefined && type === 'prompt' ? `accepted with ${JSON.stringify(text)}` : 'accepted') : 'dismissed', raw.url);
+        answer(accept, text).catch(() => { });
+    }
+    /** A dialog closed some other way (page navigated, tab closed): forget it. */
+    onDialogClosed(tab) {
+        this.pending = this.pending.filter((d) => d.tab !== tab);
+    }
     onBiDiPrompt(p) {
         // The session's prompt handler may already have answered it (handler accept/dismiss).
         if (p?.handler === 'accept' || p?.handler === 'dismiss') {
             this.capture.onDialog(p.type, p.message, `${p.handler}ed by the browser`);
             return;
         }
-        const accept = BrowserEngine.acceptsDialog(p?.type);
-        this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed');
-        this.bidi?.send('browsingContext.handleUserPrompt', { context: p?.context, accept }).catch(() => { });
+        this.onDialogOpened({ type: p?.type, message: p?.message, defaultPrompt: p?.defaultValue }, p?.context, async (accept, text) => {
+            const params = { context: p?.context, accept };
+            if (text !== undefined)
+                params.userText = text;
+            await this.bidi?.send('browsingContext.handleUserPrompt', params);
+        });
     }
     onCdpDialog(p, sessionId) {
-        const accept = BrowserEngine.acceptsDialog(p?.type);
-        this.capture.onDialog(p?.type, p?.message, accept ? 'accepted' : 'dismissed', p?.url);
         // Answer in the tab that opened it, which may not be the current one.
-        this.cdp?.send('Page.handleJavaScriptDialog', { accept }, { sessionId }).catch(() => { });
+        this.onDialogOpened(p, this.targetOfSession(sessionId), async (accept, text) => {
+            const params = { accept };
+            if (text !== undefined)
+                params.promptText = text;
+            await this.cdp?.send('Page.handleJavaScriptDialog', params, { sessionId });
+        });
+    }
+    /** CDP session id -> target (tab) id. */
+    sessionTarget = new Map();
+    targetOfSession(sessionId) {
+        if (!sessionId)
+            return this.cdp?.targetId ?? undefined;
+        return this.sessionTarget.get(sessionId);
     }
     notConnected() {
         return new Error(this.lost
@@ -216,7 +639,7 @@ export class BrowserEngine {
     }
     async doLaunch(options) {
         const { browser, headless = false, profile, port = 0 } = options;
-        const binary = BrowserEngine.findBinary(browser);
+        const binary = BrowserEngine.binaryFor(browser, options.binary === undefined ? process.env.BTOOL_BINARY : options.binary ?? undefined);
         // A fixed port that something already listens on would connect us to the wrong browser.
         if (port !== 0 && (await BrowserEngine.isPortOpen(port))) {
             throw new Error(`Port ${port} is already in use (another browser or btool session?). Choose another --port, or omit it to pick a free one.`);
@@ -224,6 +647,14 @@ export class BrowserEngine {
         this.activeBrowser = browser;
         this.resolvedProfile = await ProfileManager.resolveProfile(browser, profile);
         const profileDir = this.resolvedProfile.path;
+        const downloadDir = path.resolve(options.downloadDir ?? defaultDownloadDir());
+        await fs.mkdir(downloadDir, { recursive: true });
+        this.downloads = new DownloadTracker(downloadDir);
+        this.downloads.snapshotFolder();
+        if (browser === 'firefox' || browser === 'zen') {
+            // profileDir is always btool's own clone or temp profile, never the user's live one.
+            await fs.appendFile(path.join(profileDir, 'user.js'), firefoxDownloadPrefs(downloadDir));
+        }
         const args = [];
         if (browser === 'firefox' || browser === 'zen') {
             if (headless)
@@ -331,7 +762,14 @@ export class BrowserEngine {
             this.bidi = new BiDiClient(bidiUrl);
             await this.bidi.connect();
             // Create session
-            await this.bidi.send('session.new', { capabilities: {} });
+            // Leave dialogs to btool (#40): by default a BiDi session dismisses every prompt itself,
+            // so `dialog auto off` found nothing open and accept-mode answers never applied.
+            try {
+                await this.bidi.send('session.new', { capabilities: { alwaysMatch: { unhandledPromptBehavior: { default: 'ignore' } } } });
+            }
+            catch {
+                await this.bidi.send('session.new', { capabilities: {} }); // a build without the capability
+            }
             // Get initial browsing context (top-level contexts are the tabs)
             const tree = await this.bidi.send('browsingContext.getTree', {});
             this.tabOrder = (tree?.contexts || []).map((c) => c.context);
@@ -347,7 +785,7 @@ export class BrowserEngine {
                 this.currentContextId = this.tabOrder[0];
             }
             // Track tabs and popups as they open and close; answer dialogs.
-            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed', 'browsingContext.userPromptOpened']) {
+            for (const event of ['browsingContext.contextCreated', 'browsingContext.contextDestroyed', 'browsingContext.userPromptOpened', 'browsingContext.userPromptClosed']) {
                 try {
                     await this.bidi.send('session.subscribe', { events: [event] });
                 }
@@ -364,6 +802,8 @@ export class BrowserEngine {
                 this.onTabOpened(p.context, p.originalOpener ?? p.opener ?? null);
             });
             this.bidi.on('browsingContext.userPromptOpened', (p) => this.onBiDiPrompt(p));
+            await this.watchBiDiDownloads();
+            this.bidi.on('browsingContext.userPromptClosed', (p) => this.onDialogClosed(p?.context));
             this.bidi.on('browsingContext.contextDestroyed', (p) => {
                 if (p?.parent) {
                     this.frameParent.delete(p.context);
@@ -390,11 +830,14 @@ export class BrowserEngine {
             const firstSession = await this.cdp.attachToPage();
             await this.enableCdpSession();
             this.cdpSessions.set(this.cdp.targetId, firstSession);
+            this.sessionTarget.set(firstSession, this.cdp.targetId);
             for (const event of Capture.CDP_EVENTS) {
                 this.cdp.on(event, (params) => this.capture.onCDP(event, params));
             }
             // Answer dialogs in every tab, current or not: one left open freezes its page.
             this.cdp.onAnySession('Page.javascriptDialogOpening', (p, sessionId) => this.onCdpDialog(p, sessionId));
+            this.cdp.onAnySession('Fetch.requestPaused', (p, sessionId) => this.onCdpRequestPaused(p, sessionId));
+            this.cdp.onAnySession('Page.javascriptDialogClosed', (_p, sessionId) => this.onDialogClosed(this.targetOfSession(sessionId)));
             // Track tabs and popups (browser-level events, so they arrive whichever tab is current).
             const { targetInfos = [] } = await this.cdp.send('Target.getTargets', {}, { browserLevel: true });
             this.tabOrder = targetInfos.filter((t) => t.type === 'page').map((t) => t.targetId);
@@ -409,6 +852,7 @@ export class BrowserEngine {
                 this.onTabOpened(id, p.targetInfo.openerId ?? null);
             });
             this.cdp.on('Target.targetDestroyed', (p) => this.onTabClosed(p?.targetId));
+            await this.watchCdpDownloads();
             await this.cdp.send('Target.setDiscoverTargets', { discover: true }, { browserLevel: true });
         }
     }
@@ -423,6 +867,11 @@ export class BrowserEngine {
         await cdp.send('Network.enable');
         // Log.entryAdded: the browser's own messages (CSP violations, failed loads, deprecations).
         await cdp.send('Log.enable');
+        // A tab opened after `viewport` gets the same size, and the same routes.
+        if (this.viewport && cdp.sessionId)
+            await this.applyCdpViewport(cdp.sessionId);
+        if (this.routes.size > 0 && cdp.sessionId)
+            await this.syncCdpFetch(cdp.sessionId);
     }
     // ---- Tabs ----
     /** Tab ids (BiDi context ids / CDP target ids) in the order they opened. */
@@ -438,8 +887,11 @@ export class BrowserEngine {
             const cdp = this.cdp;
             attached = (async () => {
                 const sessionId = await cdp.attachToTarget(targetId);
+                this.sessionTarget.set(sessionId, targetId);
                 // Page.enable makes the browser report dialogs on this session, including one already open.
                 await cdp.send('Page.enable', {}, { sessionId });
+                if (this.routes.size > 0)
+                    await this.syncCdpFetch(sessionId);
                 return sessionId;
             })();
             attached.catch(() => this.cdpAttached.delete(targetId));
@@ -476,6 +928,7 @@ export class BrowserEngine {
         this.tabOrder = this.tabOrder.filter((t) => t !== id);
         this.cdpSessions.delete(id);
         this.cdpAttached.delete(id);
+        this.onDialogClosed(id);
         // If the current tab went away (a popup closed itself), carry on in the last one left.
         if (id === this.currentTabId && this.tabOrder.length > 0) {
             this.switchTab(this.tabOrder[this.tabOrder.length - 1]).catch(() => { });
@@ -542,6 +995,8 @@ export class BrowserEngine {
             : await this.resolveTab(ref);
         if (this.bidi) {
             this.currentContextId = tab.id;
+            if (this.viewport)
+                await this.applyBiDiViewport(tab.id).catch(() => { });
             try {
                 await this.bidi.send('browsingContext.activate', { context: tab.id });
             }
@@ -828,6 +1283,109 @@ export class BrowserEngine {
             await this.performBiDi(sources);
         else
             await this.dispatchCdp(calls);
+    }
+    /**
+     * Set the files of an <input type=file> (#41), as choosing them in the file picker would
+     * (which automation can't drive): the browser fires input and change. Paths are resolved
+     * here, so callers pass absolute ones (the CLI and MCP resolve them in their own cwd).
+     */
+    async upload(target, files) {
+        if (files.length === 0)
+            throw new Error('Give at least one file to upload');
+        const paths = files.map((f) => path.resolve(f));
+        for (const p of paths) {
+            let stat;
+            try {
+                stat = statSync(p);
+            }
+            catch {
+                throw new Error(`No such file: ${p}`);
+            }
+            if (!stat.isFile())
+                throw new Error(`Not a file: ${p}`);
+        }
+        const selector = toSelector(target);
+        const find = withDeepDom(`
+      const selector = ${JSON.stringify(selector)};
+      const el = __find(selector);
+      if (!el) throw new Error("Element not found: " + selector);
+      if (el.tagName !== 'INPUT' || el.type !== 'file') {
+        throw new Error(selector + " is " + (el.tagName === 'INPUT' ? "an <input type=" + el.type + ">" : "a <" + el.tagName.toLowerCase() + ">") + ", not an <input type=file>");
+      }
+      if (el.disabled) throw new Error("Element is disabled: " + selector);
+      if (${paths.length} > 1 && !el.multiple) throw new Error(selector + " takes one file (it has no multiple attribute)");
+      return el;
+    `);
+        if (this.bidi && this.currentContextId) {
+            const res = await this.bidi.send('script.evaluate', {
+                expression: find,
+                target: { context: this.currentContextId },
+                awaitPromise: true,
+                resultOwnership: 'root'
+            });
+            if (res?.type === 'exception')
+                throw new Error(`Page script error: ${describeBiDiException(res.exceptionDetails)}`);
+            const sharedId = res?.result?.sharedId;
+            if (!sharedId)
+                throw new Error(`Could not get a reference to ${selector}`);
+            try {
+                await this.bidi.send('input.setFiles', { context: this.currentContextId, element: { sharedId }, files: paths });
+            }
+            catch (err) {
+                // An input inside an iframe belongs to the iframe's own context, not the tab's.
+                if (!/no such element/i.test(String(err?.message)) || !(await this.setFilesInFrames(find, paths)))
+                    throw err;
+            }
+        }
+        else if (this.cdp) {
+            const res = await this.cdp.send('Runtime.evaluate', { expression: find, returnByValue: false, awaitPromise: true });
+            if (res?.exceptionDetails)
+                throw new Error(`Page script error: ${describeCDPException(res.exceptionDetails)}`);
+            const objectId = res?.result?.objectId;
+            if (!objectId)
+                throw new Error(`Could not get a reference to ${selector}`);
+            try {
+                await this.cdp.send('DOM.setFileInputFiles', { files: paths, objectId });
+            }
+            finally {
+                this.cdp.send('Runtime.releaseObject', { objectId }).catch(() => { });
+            }
+        }
+        else {
+            throw this.notConnected();
+        }
+        return await this.evaluate(withDeepDom(`
+      const el = __find(${JSON.stringify(selector)});
+      return { files: Array.from(el ? el.files : []).map((f) => ({ name: f.name, size: f.size })) };
+    `));
+    }
+    /** BiDi: find the input again from each iframe of the current tab and set the files there. */
+    async setFilesInFrames(find, paths) {
+        const top = this.currentContextId;
+        for (const [frame] of this.frameParent) {
+            if (this.topContext(frame) !== top)
+                continue;
+            let sharedId;
+            try {
+                const res = await this.bidi.send('script.evaluate', { expression: find, target: { context: frame }, awaitPromise: true, resultOwnership: 'root' });
+                sharedId = res?.type === 'success' ? res.result?.sharedId : undefined;
+            }
+            catch {
+                continue; // cross-origin or gone
+            }
+            if (!sharedId)
+                continue;
+            try {
+                await this.bidi.send('input.setFiles', { context: frame, element: { sharedId }, files: paths });
+                return true;
+            }
+            catch (err) {
+                if (!/no such element/i.test(String(err?.message)))
+                    throw err;
+                // in a frame nested deeper: keep looking
+            }
+        }
+        return false;
     }
     /** Choose options of a <select> by value or visible label; several for a multiple select. */
     async select(target, values) {
@@ -1521,6 +2079,61 @@ export class BrowserEngine {
             this.closing = false;
         }
     }
+    /**
+     * Save the current page as a PDF (#43). With no path, it goes to the session's temp dir,
+     * like a screenshot, and is removed on stop. Brave can only print headless.
+     */
+    async savePdf(outputPath, options = {}) {
+        const formatName = (options.format ?? 'letter').toLowerCase();
+        const paper = PAPER_FORMATS[formatName];
+        if (!paper)
+            throw new Error(`Unknown paper format '${options.format}': use ${Object.keys(PAPER_FORMATS).map((f) => f[0].toUpperCase() + f.slice(1)).join(', ')}`);
+        let data;
+        if (this.bidi && this.currentContextId) {
+            const cm = (inches) => Math.round(inches * 2.54 * 100) / 100;
+            const res = await this.bidi.send('browsingContext.print', {
+                context: this.currentContextId,
+                orientation: options.landscape ? 'landscape' : 'portrait',
+                background: Boolean(options.printBackground),
+                page: { width: cm(paper.width), height: cm(paper.height) }
+            });
+            data = res?.data;
+        }
+        else if (this.cdp) {
+            try {
+                const res = await this.cdp.send('Page.printToPDF', {
+                    landscape: Boolean(options.landscape),
+                    printBackground: Boolean(options.printBackground),
+                    paperWidth: paper.width,
+                    paperHeight: paper.height
+                });
+                data = res?.data;
+            }
+            catch (err) {
+                if (/not implemented|printToPDF is not available/i.test(String(err?.message))) {
+                    throw new Error('Brave can only save PDFs when headless: start it without --headful');
+                }
+                throw err;
+            }
+        }
+        else {
+            throw this.notConnected();
+        }
+        if (!data)
+            throw new Error('The browser returned no PDF data');
+        const bytes = Buffer.from(data, 'base64');
+        const temporary = !outputPath;
+        const target = outputPath ? path.resolve(outputPath) : path.join(await this.shotsDir(), `page-${Date.now()}.pdf`);
+        await fs.writeFile(target, bytes);
+        // A rough page count: each page object is "/Type /Page" (not /Pages).
+        const pages = (bytes.toString('latin1').match(/\/Type\s*\/Page(?![s\w])/g) || []).length || undefined;
+        const result = { path: target, bytes: bytes.length };
+        if (temporary)
+            result.temporary = true;
+        if (pages)
+            result.pages = pages;
+        return result;
+    }
     shots = null;
     /** Cached as a promise, so screenshots taken at the same time share one dir. */
     shotsDir() {
@@ -1561,6 +2174,15 @@ export class BrowserEngine {
         this.tabOrder = [];
         this.cdpSessions.clear();
         this.cdpAttached.clear();
+        this.sessionTarget.clear();
+        this.pending = [];
+        this.viewport = undefined;
+        this.originalUserAgent = undefined;
+        this.routes = new RouteTable();
+        this.downloads = null;
+        this.bidiDownloadEvents = false;
+        this.bidiIntercept = null;
+        this.bidiRouting = false;
         this.frameParent.clear();
     }
 }

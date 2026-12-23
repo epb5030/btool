@@ -1,4 +1,6 @@
 import { Capture, LogEntry, NetworkEvent } from './capture.js';
+import { Route, RouteSpec } from './routes.js';
+import { Download } from './downloads.js';
 import { CookieLoadFailure, StoredCookie } from './cookies.js';
 import { A11yNode } from './a11y.js';
 import { MouseButton } from './input.js';
@@ -49,6 +51,43 @@ export interface WaitResult {
     waitedMs: number;
     url?: string;
 }
+export interface Viewport {
+    width: number;
+    height: number;
+    /** Device pixel ratio. Default 1. */
+    deviceScaleFactor?: number;
+    /** Touch, a mobile user agent and the mobile meta-viewport behaviour (Brave only; see setViewport). */
+    mobile?: boolean;
+}
+export declare const VIEWPORT_PRESETS: Record<string, Viewport>;
+/** "1280x800", a preset name, or "reset" (undefined). */
+export declare function parseViewport(spec: string, scale?: number): Viewport | undefined;
+/** Paper sizes in inches (CDP); BiDi takes centimetres. */
+export declare const PAPER_FORMATS: Record<string, {
+    width: number;
+    height: number;
+}>;
+export interface PdfOptions {
+    landscape?: boolean;
+    /** Print background colours and images. Default false, as in a browser's print dialog. */
+    printBackground?: boolean;
+    /** A key of PAPER_FORMATS (any case). Default letter. */
+    format?: string;
+}
+export declare const DIALOG_MODES: readonly ["default", "accept", "dismiss", "manual"];
+export type DialogMode = (typeof DIALOG_MODES)[number];
+export interface PendingDialog {
+    id: number;
+    type: string;
+    message: string;
+    defaultPrompt?: string;
+    url?: string;
+    /** Tab (BiDi context / CDP target) it belongs to. */
+    tab?: string;
+    /** In the current tab: commands there are refused until it is answered. */
+    current?: boolean;
+    opened: number;
+}
 export interface ScreenshotOptions {
     /** The whole scrollable document, not just the viewport. */
     fullPage?: boolean;
@@ -72,6 +111,15 @@ export interface LaunchOptions {
     port?: number;
     /** Close an already-running browser first instead of refusing to start. */
     restart?: boolean;
+    /** Where downloads are saved (#44). Default: defaultDownloadDir(), which survives stop. */
+    downloadDir?: string;
+    /**
+     * The browser executable, instead of looking for the usual one (#39): e.g. Firefox for
+     * `zen`, or Chromium/Chrome for `brave`. Omitted: the BTOOL_BINARY environment variable.
+     * null: the usual binary (the daemon passes the client's choice, never its own environment,
+     * which may be from an earlier start).
+     */
+    binary?: string | null;
 }
 /** Thrown when launch() is called while a browser is already running (or starting). */
 export declare class BrowserAlreadyRunningError extends Error {
@@ -91,6 +139,8 @@ export declare class BrowserEngine {
     /** Console messages, uncaught exceptions and network requests of the current session. */
     readonly capture: Capture;
     static readonly BINARY_CANDIDATES: Record<BrowserType, string[]>;
+    /** An explicit binary (checked), else the usual one for the browser. */
+    static binaryFor(type: BrowserType, override?: string): string;
     static findBinary(type: BrowserType): string;
     private launching;
     private closing;
@@ -106,8 +156,97 @@ export declare class BrowserEngine {
      * dismissed, the safe answer, as if the user pressed Cancel.
      */
     static acceptsDialog(kind: string): boolean;
+    private downloads;
+    /** BiDi: whether the browser reports finished downloads (browsingContext.downloadEnd). */
+    private bidiDownloadEvents;
+    get downloadDir(): string | undefined;
+    listDownloads(): Download[];
+    /**
+     * Brave: save each download under a temporary GUID name, then rename it to the suggested
+     * name (made unique) when done, so the saved path is known and nothing is overwritten.
+     */
+    private watchCdpDownloads;
+    /**
+     * Zen/Firefox: the profile prefs already point downloads at the folder. Newer builds also
+     * take browser.setDownloadBehavior and report downloadEnd with the saved path; older ones
+     * are watched through the folder instead.
+     */
+    private watchBiDiDownloads;
+    /** Wait for a download that finishes (or finished since the last wait) and return it. */
+    waitForDownload(timeoutMs?: number): Promise<Download & {
+        waitedMs: number;
+    }>;
+    private routes;
+    /** BiDi: the intercept id while routes exist. */
+    private bidiIntercept;
+    private bidiRouting;
+    addRoute(spec: RouteSpec): Promise<Route>;
+    removeRoutes(ref?: string | number): Promise<number>;
+    listRoutes(): Route[];
+    /** Intercept requests only while there is a route: interception slows every request down. */
+    private syncInterception;
+    private syncCdpFetch;
+    /** Fetch.requestPaused, from any tab: block, mock or let it through. */
+    private onCdpRequestPaused;
+    /** network.beforeRequestSent for an intercepted request: block, mock or let it through. */
+    private onBiDiRequest;
+    private viewport;
+    get viewportSetting(): Viewport | undefined;
+    /** What the page sees: its window size and pixel ratio. */
+    measureViewport(): Promise<{
+        width: number;
+        height: number;
+        deviceScaleFactor: number;
+        touch: boolean;
+        userAgent: string;
+    }>;
+    /**
+     * Emulate a screen size for every tab, the ones opened later included (undefined resets).
+     * Brave: Emulation.setDeviceMetricsOverride, plus touch and a mobile user agent with
+     * `mobile`. Zen/Firefox: browsingContext.setViewport, size and pixel ratio only.
+     */
+    setViewport(viewport: Viewport | undefined): Promise<{
+        applied: Viewport | undefined;
+        mobileEmulated: boolean;
+    }>;
+    private applyBiDiViewport;
+    private originalUserAgent;
+    private applyCdpViewport;
+    private dialogMode;
+    private dialogPromptText;
+    private pending;
+    private dialogWaiters;
+    private dialogSeq;
+    /**
+     * default: alert/beforeunload accepted, confirm/prompt dismissed. accept / dismiss: every
+     * dialog (a prompt gets `promptText`, else its default). manual: left open for
+     * answerDialog(); until then commands on that tab are refused instead of hanging.
+     */
+    setDialogMode(mode: DialogMode, promptText?: string): void;
+    get dialogSettings(): {
+        mode: DialogMode;
+        promptText?: string;
+    };
+    /** Dialogs left open (manual mode), oldest first. */
+    pendingDialogs(): PendingDialog[];
+    /** The open dialog that blocks the current tab, if any. */
+    blockingDialog(): PendingDialog | undefined;
+    /** Resolves when a dialog is left open in the current tab (manual mode). */
+    nextDialog(): {
+        promise: Promise<PendingDialog>;
+        cancel: () => void;
+    };
+    /** Answer an open dialog: the current tab's, else the newest. */
+    answerDialog(accept: boolean, text?: string): Promise<PendingDialog>;
+    private isCurrentTab;
+    private onDialogOpened;
+    /** A dialog closed some other way (page navigated, tab closed): forget it. */
+    private onDialogClosed;
     private onBiDiPrompt;
     private onCdpDialog;
+    /** CDP session id -> target (tab) id. */
+    private sessionTarget;
+    private targetOfSession;
     private notConnected;
     /**
      * After startup, nothing else notices the browser exiting or its debugging connection
@@ -197,6 +336,19 @@ export declare class BrowserEngine {
     }>;
     /** Press a key or chord ("Enter", "Escape", "Control+a", "Shift+Tab"), optionally on `target`. */
     press(chord: string, target?: string): Promise<void>;
+    /**
+     * Set the files of an <input type=file> (#41), as choosing them in the file picker would
+     * (which automation can't drive): the browser fires input and change. Paths are resolved
+     * here, so callers pass absolute ones (the CLI and MCP resolve them in their own cwd).
+     */
+    upload(target: string, files: string[]): Promise<{
+        files: Array<{
+            name: string;
+            size: number;
+        }>;
+    }>;
+    /** BiDi: find the input again from each iframe of the current tab and set the files there. */
+    private setFilesInFrames;
     /** Choose options of a <select> by value or visible label; several for a multiple select. */
     select(target: string, values: string[]): Promise<{
         selected: string[];
@@ -322,6 +474,16 @@ export declare class BrowserEngine {
      */
     private static terminate;
     close(): Promise<void>;
+    /**
+     * Save the current page as a PDF (#43). With no path, it goes to the session's temp dir,
+     * like a screenshot, and is removed on stop. Brave can only print headless.
+     */
+    savePdf(outputPath?: string, options?: PdfOptions): Promise<{
+        path: string;
+        temporary?: boolean;
+        bytes: number;
+        pages?: number;
+    }>;
     private shots;
     /** Cached as a promise, so screenshots taken at the same time share one dir. */
     private shotsDir;

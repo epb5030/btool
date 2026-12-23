@@ -42,6 +42,7 @@ export class Capture {
         this.open.clear();
         this.openContext.clear();
         this.cdpStart.clear();
+        this.routedEarly.clear();
     }
     static isError(l) {
         return l.level === 'error' || l.type === 'exception';
@@ -115,7 +116,28 @@ export class Capture {
         if (this.logs.length > MAX_ENTRIES)
             this.logs.shift();
     }
+    /** Routes that handled a request before its start event arrived, by key. */
+    routedEarly = new Map();
+    /**
+     * Note that a route handled this request: CDP key = the Network requestId (Fetch's
+     * networkId); BiDi key = `${request}:${redirectCount}`, as onBiDi builds it.
+     */
+    markRouted(key, route) {
+        const ev = this.open.get(key);
+        if (ev) {
+            ev.route = route;
+            return;
+        }
+        if (this.routedEarly.size > MAX_ENTRIES)
+            this.routedEarly.clear();
+        this.routedEarly.set(key, route);
+    }
     startRequest(key, ev) {
+        const routed = this.routedEarly.get(key);
+        if (routed) {
+            ev.route = routed;
+            this.routedEarly.delete(key);
+        }
         this.open.set(key, ev);
         this.network.push(ev);
         if (this.network.length > MAX_ENTRIES) {

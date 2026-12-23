@@ -1,7 +1,9 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS, rotateLogIfLarge } from '../daemon/client.js';
-import { DaemonServer } from '../daemon/server.js';
+import { DaemonServer, DaemonRequest, DaemonResponse, describeDialog } from '../daemon/server.js';
+import { parseViewport, type PendingDialog, type Viewport } from '../engine/browser.js';
+import { contentTypeForFile } from '../engine/routes.js';
 import { logPath, socketPath } from '../daemon/paths.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
 
@@ -14,7 +16,11 @@ function daemonLog(msg: string): void {
 
 /** The flags that take a value, per command (only these are parsed as flags there). */
 const VALUE_FLAGS: Record<string, string[]> = {
-  start: ['--browser', '--profile', '--port'],
+  start: ['--browser', '--profile', '--port', '--viewport', '--downloads', '--binary'],
+  viewport: ['--scale'],
+  pdf: ['-o', '--output', '--format'],
+  block: ['--method'],
+  mock: ['--status', '--body', '--body-file', '--content-type', '--header', '--method'],
   screenshot: ['-o', '--output', '--selector', '-s'],
   click: ['--wait-for', '-w'],
   type: ['--delay'],
@@ -63,6 +69,11 @@ export async function handleCLI(args: string[]): Promise<void> {
       let profile: string | undefined;
       let port: number | undefined; // default: the browser picks a free port
       let restart = false;
+      let viewport: Viewport | undefined;
+      // Like BTOOL_BINARY: the client's environment, not that of a daemon from an earlier start.
+      let downloadDir: string | undefined = process.env.BTOOL_DOWNLOADS ? path.resolve(process.env.BTOOL_DOWNLOADS) : undefined;
+      // Sent with the request: a daemon that was already running has an older environment.
+      let binary: string | undefined = process.env.BTOOL_BINARY || undefined;
 
       for (let i = 1; i < args.length; i++) {
         if (args[i] === '--browser' && args[i + 1]) {
@@ -81,6 +92,17 @@ export async function handleCLI(args: string[]): Promise<void> {
           port = parsePort(args[++i]);
         } else if (args[i] === '--restart') {
           restart = true;
+        } else if (args[i] === '--binary' && args[i + 1]) {
+          binary = args[++i];
+          if (binary.includes('/')) binary = path.resolve(binary);
+        } else if (args[i] === '--downloads' && args[i + 1]) {
+          downloadDir = path.resolve(args[++i]);
+        } else if (args[i] === '--viewport' && args[i + 1]) {
+          try {
+            viewport = parseViewport(args[++i]);
+          } catch (err: any) {
+            usage('start', err.message);
+          }
         }
       }
 
@@ -92,9 +114,9 @@ export async function handleCLI(args: string[]): Promise<void> {
         process.exit(1);
       }
 
-      const res = await DaemonClient.send({
+      const res = await send({
         action: 'start',
-        payload: { browser, headless, profile, port, restart }
+        payload: { browser, headless, profile, port, restart, viewport, downloadDir, binary }
       });
 
       if (res.success) {
@@ -112,7 +134,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool navigate <url>');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'navigate', payload: { url } });
+      const res = await send({ action: 'navigate', payload: { url } });
       if (res.success) {
         console.log(`✓ Navigated to ${url}`);
       } else {
@@ -125,7 +147,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'snapshot': {
       const a11y = args.includes('--a11y');
       const json = args.includes('--json');
-      const res = await DaemonClient.send({ action: 'snapshot', payload: { a11y, json } });
+      const res = await send({ action: 'snapshot', payload: { a11y, json } });
       if (res.success) {
         if (json) {
           console.log(JSON.stringify(res.data, null, 2));
@@ -158,7 +180,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       }
 
-      const res = await DaemonClient.send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
+      const res = await send({ action: 'screenshot', payload: { path: targetPath === undefined ? undefined : path.resolve(targetPath), fullPage, selector } });
       if (res.success) {
         const size = res.data.width ? ` (${res.data.width}x${res.data.height})` : '';
         console.log(`✓ Screenshot saved: ${res.data.path}${size}${res.data.temporary ? ' (temporary: removed by btool stop; use -o to keep it)' : ''}`);
@@ -171,7 +193,7 @@ export async function handleCLI(args: string[]): Promise<void> {
 
     case 'elements':
     case 'tags': {
-      const res = await DaemonClient.send({ action: 'elements' });
+      const res = await send({ action: 'elements' });
       if (res.success) {
         const items = res.data as Array<{ id: number; type: string; text: string; href?: string; where?: string }>;
         if (items.length === 0) {
@@ -193,7 +215,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'cookies': {
       const sub = args[1] || 'get';
       if (sub === 'get') {
-        const res = await DaemonClient.send({ action: 'cookies-get' });
+        const res = await send({ action: 'cookies-get' });
         if (res.success) {
           console.log(JSON.stringify(res.data, null, 2));
         } else {
@@ -202,7 +224,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       } else if (sub === 'save') {
         const targetPath = args[2] || 'cookies.json';
-        const res = await DaemonClient.send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
+        const res = await send({ action: 'cookies-save', payload: { path: path.resolve(targetPath) } });
         if (res.success) {
           console.log(`✓ Saved ${res.data.count} cookies to: ${res.data.path} (keep it private: it can hold logins)`);
         } else {
@@ -215,7 +237,7 @@ export async function handleCLI(args: string[]): Promise<void> {
           console.error('Usage: btool cookies load <path>');
           process.exit(1);
         }
-        const res = await DaemonClient.send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
+        const res = await send({ action: 'cookies-load', payload: { path: path.resolve(sourcePath) } });
         if (res.success) {
           const failed: Array<{ name: string; domain?: string; error: string }> = res.data.failed ?? [];
           console.log(`${failed.length ? '⚠' : '✓'} Loaded ${res.data.loaded} cookies.${failed.length ? ` ${failed.length} could not be set:` : ''}`);
@@ -235,7 +257,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'logs': {
       const clear = args.includes('--clear');
       const errorsOnly = args.includes('--errors');
-      const res = await DaemonClient.send({ action: 'logs', payload: { clear, errorsOnly } });
+      const res = await send({ action: 'logs', payload: { clear, errorsOnly } });
       if (res.success) {
         let logs = res.data as Array<{ level: string; text: string; timestamp: number; type?: string; url?: string }>;
         if (logs.length === 0) {
@@ -257,7 +279,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'network': {
       const clear = args.includes('--clear');
       const failedOnly = args.includes('--failed');
-      const res = await DaemonClient.send({ action: 'network', payload: { clear, failedOnly } });
+      const res = await send({ action: 'network', payload: { clear, failedOnly } });
       if (res.success) {
         let events = res.data as Array<{ method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }>;
         if (events.length === 0) {
@@ -289,7 +311,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       }
       if (!selector) usage('click');
       // The daemon answers only after the post-click wait, so give the request that long on top.
-      const res = await DaemonClient.send(
+      const res = await send(
         { action: 'click', payload: { selector, waitForMs, ...opts } },
         DEFAULT_DAEMON_TIMEOUT_MS + waitForMs
       );
@@ -297,8 +319,151 @@ export async function handleCLI(args: string[]): Promise<void> {
       break;
     }
 
+    case 'block':
+    case 'mock': {
+      const rest = args.slice(1);
+      const patterns: string[] = [];
+      const spec: Record<string, any> = { action: command };
+      const headers: Record<string, string> = {};
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (a === '--method') spec.method = rest[++i];
+        else if (command === 'mock' && a === '--status') {
+          spec.status = Number(rest[++i]);
+          if (!Number.isInteger(spec.status)) usage('mock', `bad --status '${rest[i] ?? ''}'`);
+        } else if (command === 'mock' && a === '--body') spec.body = rest[++i];
+        else if (command === 'mock' && a === '--body-file') {
+          const file = path.resolve(rest[++i] ?? '');
+          let bytes: Buffer;
+          try {
+            bytes = fs.readFileSync(file);
+          } catch (err: any) {
+            usage('mock', `can't read --body-file: ${err.message}`);
+          }
+          spec.bodyBase64 = bytes!.toString('base64');
+          spec.contentType ??= contentTypeForFile(file);
+        } else if (command === 'mock' && a === '--content-type') spec.contentType = rest[++i];
+        else if (command === 'mock' && a === '--header') {
+          const h = rest[++i] ?? '';
+          const at = h.indexOf(':');
+          if (at <= 0) usage('mock', `bad --header '${h}': use 'Name: value'`);
+          headers[h.slice(0, at).trim()] = h.slice(at + 1).trim();
+        } else if (a.startsWith('--')) usage(command, `unknown option '${a}'`);
+        else patterns.push(a);
+      }
+      if (patterns.length === 0 || (command === 'mock' && patterns.length > 1)) usage(command);
+      if (Object.keys(headers).length) spec.headers = headers;
+      const added: any[] = [];
+      for (const pattern of patterns) {
+        const res = await send({ action: 'route', payload: { op: 'add', route: { ...spec, pattern } } });
+        if (!res.success) report(res, () => '');
+        added.push(res.data.added);
+      }
+      console.log(added.map((r) => `✓ Route ${r.id}: ${describeRoute(r)}`).join('\n'));
+      break;
+    }
+
+    case 'routes': {
+      const res = await send({ action: 'route', payload: { op: 'list' } });
+      report(res, () => res.data.routes.length ? formatRoutes(res.data.routes) : 'No routes: every request goes through.');
+      break;
+    }
+
+    case 'unroute': {
+      const ref = args[1] === '--all' ? undefined : args[1];
+      if (args[1] === undefined) usage('unroute');
+      const res = await send({ action: 'route', payload: { op: 'remove', ref } });
+      if (res.success && res.data.removed === 0 && ref !== undefined) {
+        console.error(`✗ Error: no route ${/^\d+$/.test(ref) ? ref : `with pattern ${JSON.stringify(ref)}`}${res.data.routes.length ? `. Routes:\n${formatRoutes(res.data.routes)}` : ' (there are none)'}`);
+        process.exit(1);
+      }
+      report(res, () => `✓ Removed ${res.data.removed} route${res.data.removed === 1 ? '' : 's'}${res.data.routes.length ? `; still active:\n${formatRoutes(res.data.routes)}` : ''}`);
+      break;
+    }
+
+    case 'upload': {
+      const [target, ...files] = args.slice(1);
+      if (!target || files.length === 0) usage('upload');
+      const res = await send({ action: 'upload', payload: { selector: target, files: files.map((f) => path.resolve(f)) } });
+      report(res, () => `✓ Set ${res.data.files.length} file${res.data.files.length === 1 ? '' : 's'} on ${target}: ${res.data.files.map((f: any) => `${f.name} (${f.size} bytes)`).join(', ')}`);
+      break;
+    }
+
+    case 'pdf': {
+      let target: string | undefined;
+      let format: string | undefined;
+      let landscape = false;
+      let printBackground = false;
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-o' || a === '--output') target = args[++i];
+        else if (a === '--format') format = args[++i];
+        else if (a === '--landscape') landscape = true;
+        else if (a === '--background') printBackground = true;
+        else if (!target && !a.startsWith('-')) target = a;
+        else usage('pdf', `unknown option '${a}'`);
+      }
+      const res = await send({ action: 'pdf', payload: { path: target === undefined ? undefined : path.resolve(target), format, landscape, printBackground } });
+      report(res, () => {
+        const d = res.data;
+        const kb = `${Math.max(1, Math.round(d.bytes / 1024))} KB`;
+        return `✓ PDF saved: ${d.path} (${d.pages ? `${d.pages} page${d.pages === 1 ? '' : 's'}, ` : ''}${kb})${d.temporary ? ' (temporary: removed by btool stop; use -o to keep it)' : ''}`;
+      });
+      break;
+    }
+
+    case 'viewport': {
+      const rest = args.slice(1);
+      let scale: number | undefined;
+      const at = rest.indexOf('--scale');
+      if (at >= 0) {
+        scale = Number(rest[at + 1]);
+        if (!(scale > 0 && scale <= 10)) usage('viewport', `bad --scale '${rest[at + 1] ?? ''}': use a number above 0, up to 10`);
+        rest.splice(at, 2);
+      }
+      if (rest.length > 1) usage('viewport');
+      let payload: Record<string, unknown> = {};
+      if (rest[0]) {
+        try {
+          payload = { viewport: parseViewport(rest[0], scale) ?? null };
+        } catch (err: any) {
+          usage('viewport', err.message);
+        }
+      }
+      const res = await send({ action: 'viewport', payload });
+      report(res, () => {
+        const { setting, page, mobileEmulated } = res.data;
+        const now = `${page.width}x${page.height} at ${page.deviceScaleFactor}x${page.touch ? ', touch' : ''}`;
+        if (!('viewport' in payload)) return `Viewport: ${setting ? `${setting.width}x${setting.height} @${setting.deviceScaleFactor}x${setting.mobile ? ' mobile' : ''}` : 'not set (the window size)'}; the page sees ${now}`;
+        if (!setting) return `✓ Viewport reset; the page sees ${now}`;
+        let note = setting.mobile && !mobileEmulated ? '\n  (Zen/Firefox: size and pixel ratio only; no touch or mobile user agent)' : '';
+        if (setting.mobile && mobileEmulated && page.width !== setting.width) note += `\n  (the page has no <meta name=viewport>, so it lays out ${page.width}px wide, as on a phone)`;
+        return `✓ Viewport ${setting.width}x${setting.height} @${setting.deviceScaleFactor}x${setting.mobile ? ' mobile' : ''}; the page sees ${now}${note}`;
+      });
+      break;
+    }
+
+    case 'dialog': {
+      const sub = args[1] ?? 'list';
+      let payload: Record<string, unknown>;
+      if (sub === 'accept') payload = { op: 'accept', text: args[2] };
+      else if (sub === 'dismiss') payload = { op: 'dismiss' };
+      else if (sub === 'list') payload = { op: 'list' };
+      else if (sub === 'auto' && ['default', 'accept', 'dismiss', 'off'].includes(args[2])) {
+        payload = { op: 'mode', mode: args[2] === 'off' ? 'manual' : args[2], text: args[3] };
+      } else usage('dialog');
+      const res = await send({ action: 'dialog', payload: payload! });
+      report(res, () => {
+        const d = res.data;
+        if (d.answered) return `✓ ${d.accepted ? 'Accepted' : 'Dismissed'} the ${describeDialog(d.answered)}${d.pending.length ? `\nStill open:\n${formatDialogs(d.pending)}` : ''}`;
+        const mode = d.mode === 'manual' ? 'off (dialogs stay open until answered)' : d.mode === 'default' ? 'default (alert/beforeunload accepted, confirm/prompt dismissed)' : `${d.mode} (every dialog${d.promptText !== undefined ? `; prompts get ${JSON.stringify(d.promptText)}` : ''})`;
+        return `Dialogs answered automatically: ${mode}${d.pending.length ? `\nOpen:\n${formatDialogs(d.pending)}` : '\nNo dialog is open.'}`;
+      });
+      break;
+    }
+
     case 'tabs': {
-      const res = await DaemonClient.send({ action: 'tabs' });
+      const res = await send({ action: 'tabs' });
       report(res, () => formatTabs(res.data.tabs) + (res.data.followPopups ? '\n(following popups)' : ''));
       break;
     }
@@ -311,7 +476,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       else if (sub === 'follow' && (args[2] === 'on' || args[2] === 'off')) payload = { op: 'follow', follow: args[2] === 'on' };
       else if (sub && sub !== 'follow') payload = { op: 'switch', ref: sub };
       else usage('tab');
-      const res = await DaemonClient.send({ action: 'tab', payload: payload! });
+      const res = await send({ action: 'tab', payload: payload! });
       report(res, () => {
         if (payload.op === 'follow') return `✓ ${res.data.followPopups ? 'Following' : 'Not following'} popups`;
         const cur = res.data.current;
@@ -324,7 +489,7 @@ export async function handleCLI(args: string[]): Promise<void> {
     case 'hover': {
       const selector = args[1];
       if (!selector) usage('hover');
-      const res = await DaemonClient.send({ action: 'hover', payload: { selector, force: args.includes('--force') } });
+      const res = await send({ action: 'hover', payload: { selector, force: args.includes('--force') } });
       report(res, () => `✓ Hovering over ${selector}`);
       break;
     }
@@ -341,7 +506,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       // `type <text>` types into whatever has focus; `type <selector> <text>` focuses it first.
       if (positional.length < 1 || positional.length > 2) usage('type');
       const [selector, text] = positional.length === 2 ? positional : [undefined, positional[0]];
-      const res = await DaemonClient.send(
+      const res = await send(
         { action: 'type', payload: { selector, text, clear, delayMs } },
         DEFAULT_DAEMON_TIMEOUT_MS + (delayMs ?? 0) * [...text].length
       );
@@ -359,7 +524,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         else usage('press', `unexpected argument '${args[i]}'`);
       }
       if (!key) usage('press');
-      const res = await DaemonClient.send({ action: 'press', payload: { key, selector } });
+      const res = await send({ action: 'press', payload: { key, selector } });
       report(res, () => `✓ Pressed ${key}${selector ? ` on ${selector}` : ''}`);
       break;
     }
@@ -368,7 +533,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       const selector = args[1];
       const values = args.slice(2);
       if (!selector || values.length === 0) usage('select');
-      const res = await DaemonClient.send({ action: 'select', payload: { selector, values } });
+      const res = await send({ action: 'select', payload: { selector, values } });
       report(res, () => `✓ Selected ${res.data.selected.map((v: string) => JSON.stringify(v)).join(', ')} in ${selector}`);
       break;
     }
@@ -385,7 +550,7 @@ export async function handleCLI(args: string[]): Promise<void> {
       } else {
         usage('scroll');
       }
-      const res = await DaemonClient.send({ action: 'scroll', payload: payload! });
+      const res = await send({ action: 'scroll', payload: payload! });
       report(res, () => `✓ Scrolled (page at x=${res.data.scrollX}, y=${res.data.scrollY})`);
       break;
     }
@@ -403,6 +568,8 @@ export async function handleCLI(args: string[]): Promise<void> {
           cond.url = args[++i];
         } else if (a === '--gone' && args[i + 1] !== undefined) {
           cond.gone = args[++i];
+        } else if (a === '--download') {
+          cond.download = 1;
         } else if (a === '--network-idle') {
           // Optional value: idle period in ms (default 500).
           cond.networkIdleMs = args[i + 1] !== undefined && /^\d+$/.test(args[i + 1]) ? parseMs(args[++i], '--network-idle') : 500;
@@ -414,11 +581,14 @@ export async function handleCLI(args: string[]): Promise<void> {
         }
       }
       if (Object.keys(cond).length !== 1) {
-        console.error('Usage: btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id> | --network-idle [ms]  [--timeout <ms>]');
+        console.error('Usage: btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id> | --network-idle [ms] | --download  [--timeout <ms>]');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'wait-for', payload: { ...cond, timeout: timeoutMs } }, timeoutMs + 30000);
-      if (res.success) {
+      const res = await send({ action: 'wait-for', payload: { ...cond, timeout: timeoutMs } }, timeoutMs + 30000);
+      if (res.success && cond.download) {
+        const d = res.data.download;
+        console.log(`✓ Downloaded ${d.path} (${d.bytes ?? '?'} bytes, after ${d.waitedMs}ms)${d.url ? `\n  from ${d.url}` : ''}`);
+      } else if (res.success) {
         const what = cond.selector !== undefined ? `Element found: ${cond.selector}`
           : cond.gone !== undefined ? `Element gone: ${cond.gone}`
           : cond.text !== undefined ? `Text found: ${JSON.stringify(cond.text)}`
@@ -439,7 +609,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool fill <selector> <value>');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'fill', payload: { selector, value } });
+      const res = await send({ action: 'fill', payload: { selector, value } });
       if (res.success) {
         const kind = res.data?.kind ? ` (${res.data.kind})` : '';
         console.log(`✓ Filled ${selector}${kind}`);
@@ -456,7 +626,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool eval <expression>');
         process.exit(1);
       }
-      const res = await DaemonClient.send({ action: 'evaluate', payload: { expression } });
+      const res = await send({ action: 'evaluate', payload: { expression } });
       if (res.success) {
         console.log(typeof res.data === 'object' ? JSON.stringify(res.data, null, 2) : res.data);
       } else {
@@ -493,7 +663,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         console.error('Usage: btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>');
         process.exit(1);
       }
-      const res = await DaemonClient.send(
+      const res = await send(
         { action: 'exec', payload: { command: commandStr, cwd, timeoutMs } },
         timeoutMs ? timeoutMs + DEFAULT_DAEMON_TIMEOUT_MS : 0
       );
@@ -515,10 +685,12 @@ export async function handleCLI(args: string[]): Promise<void> {
         if (state === 'unresponsive') process.exit(1);
         return;
       }
-      const res = await DaemonClient.send({ action: 'status' });
+      const res = await send({ action: 'status' });
       if (res.success) {
         console.log(`Active browser: ${res.data.activeBrowser || 'None'}${res.data.port ? ` (debugging port ${res.data.port})` : ''}`);
         if (!res.data.activeBrowser && res.data.lost) console.log(`Last session ended: ${res.data.lost}`);
+        if (res.data.dialogs?.length) console.log(`Open dialogs:\n${formatDialogs(res.data.dialogs)}`);
+        if (res.data.downloadDir) console.log(`Downloads: ${res.data.downloadDir}${res.data.downloads ? ` (${res.data.downloads} this session)` : ''}`);
         if (res.data.pid) console.log(`Daemon: pid ${res.data.pid}, socket ${res.data.socket}`);
         console.log(`Log: ${logPath()}`);
       } else {
@@ -535,7 +707,7 @@ export async function handleCLI(args: string[]): Promise<void> {
         if (state === 'unresponsive') process.exit(1);
         return;
       }
-      const res = await DaemonClient.send({ action: 'stop' });
+      const res = await send({ action: 'stop' });
       if (res.success) {
         console.log('✓ Stopped session and browser.');
       } else {
@@ -559,6 +731,14 @@ export function formatTabs(tabs: Array<{ index: number; id: string; url: string;
 }
 
 const USAGE: Record<string, string> = {
+  block: 'btool block <url-pattern>... [--method GET]   (pattern: substring, glob with *, or /regex/)',
+  mock: 'btool mock <url-pattern> [--status 200] [--body <text> | --body-file <file>] [--content-type <type>] [--header "Name: value"]... [--method GET]',
+  unroute: 'btool unroute <id|pattern> | --all',
+  upload: 'btool upload <selector|id> <file>...',
+  pdf: 'btool pdf [-o <path>] [--format A4|Letter|Legal|A3|A5|Tabloid] [--landscape] [--background]',
+  viewport: 'btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]',
+  start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--downloads <dir>] [--binary <path>] [--restart]',
+  dialog: 'btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]',
   tab: 'btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off',
   click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',
   hover: 'btool hover <selector|id> [--force]',
@@ -574,6 +754,34 @@ function usage(command: string, problem?: string): never {
   process.exit(1);
 }
 
+/**
+ * Every CLI request goes through here. A command that opened a dialog left open (dialog mode
+ * manual) returns before its own result: say so and stop, instead of printing a result it
+ * doesn't have.
+ */
+async function send(request: DaemonRequest, timeoutMs?: number): Promise<DaemonResponse> {
+  const res = await DaemonClient.send(request, timeoutMs);
+  if (res.success && res.dialog) {
+    console.log(`⚠ The page opened a ${describeDialog(res.dialog)}${res.dialog.defaultPrompt ? ` (default ${JSON.stringify(res.dialog.defaultPrompt)})` : ''} and is waiting for an answer.`);
+    console.log('  Answer it with: btool dialog accept [text] | btool dialog dismiss');
+    process.exit(0);
+  }
+  return res;
+}
+
+export function describeRoute(r: { pattern: string; action: string; method?: string; status?: number; hits?: number }): string {
+  const what = r.action === 'block' ? 'block' : `mock with ${r.status ?? 200}`;
+  return `${what} ${r.method ? `${r.method} ` : ''}${r.pattern}${r.hits ? ` (${r.hits} request${r.hits === 1 ? '' : 's'} so far)` : ''}`;
+}
+
+export function formatRoutes(routes: Array<{ id: number; pattern: string; action: string; method?: string; status?: number; hits?: number }>): string {
+  return routes.map((r) => `  [${r.id}] ${describeRoute(r)}`).join('\n');
+}
+
+export function formatDialogs(pending: PendingDialog[]): string {
+  return pending.map((d) => `${d.current ? '*' : ' '} ${describeDialog(d)}${d.defaultPrompt ? ` (default ${JSON.stringify(d.defaultPrompt)})` : ''}${d.current ? '' : ' (another tab)'}`).join('\n');
+}
+
 function report(res: { success: boolean; error?: string }, ok: () => string): void {
   if (res.success) {
     console.log(ok());
@@ -583,14 +791,14 @@ function report(res: { success: boolean; error?: string }, ok: () => string): vo
   }
 }
 
-export function formatNetworkEvent(ev: { method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number }): string {
+export function formatNetworkEvent(ev: { method: string; url: string; state?: string; status?: number; error?: string; durationMs?: number; route?: string }): string {
   const tag = ev.state === 'failed'
     ? `[FAILED ${ev.error ?? ''}]`.replace(' ]', ']')
     : ev.state === 'pending' || ev.status === undefined
       ? '[PENDING]'
       : `[${ev.status}]`;
   const time = ev.durationMs !== undefined && ev.state !== 'pending' ? ` (${ev.durationMs}ms)` : '';
-  return `${tag} ${ev.method} ${ev.url}${time}`;
+  return `${tag} ${ev.method} ${ev.url}${time}${ev.route ? ` [${ev.route}]` : ''}`;
 }
 
 /** For status/stop when no daemon answers; removes a stale socket so the next start is clean. */
@@ -634,7 +842,8 @@ btool - Cross-browser CLI & MCP Automation Tool
 Targeting Zen Browser, Firefox, and Brave with CLI Execution
 
 USAGE:
-  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>] [--restart]
+  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>]
+              [--viewport WxH|mobile|tablet|desktop] [--downloads <dir>] [--binary <path>] [--restart]
   btool navigate <url>
   btool snapshot [--a11y] [--json]
   btool elements
@@ -644,6 +853,14 @@ USAGE:
   btool network [--failed] [--clear]
   btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
   btool tabs
+  btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]
+  btool upload <selector|id> <file>...
+  btool block <url-pattern>... [--method <m>]
+  btool mock <url-pattern> [--status <n>] [--body <text> | --body-file <file>] [--content-type <t>]
+             [--header "Name: value"]... [--method <m>]
+  btool routes | unroute <id|pattern> | unroute --all
+  btool pdf [-o <path>] [--format A4|Letter|...] [--landscape] [--background]
+  btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]
   btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off
   btool hover <selector|id> [--force]
   btool type [<selector|id>] <text> [--clear] [--delay <ms>]
@@ -651,7 +868,7 @@ USAGE:
   btool select <selector|id> <value|label>...
   btool scroll <selector|id> | top | bottom | <deltaX> <deltaY>
   btool wait <selector|id> | --text <text> | --url <substring|/regex/> | --gone <selector|id>
-             | --network-idle [ms]   [--timeout <ms>]
+             | --network-idle [ms] | --download   [--timeout <ms>]
   btool fill <selector|id> <value>
   btool eval <expression>
   btool exec [--timeout <ms>] [--cwd <dir>] [--] <command>
@@ -666,6 +883,9 @@ MCP:
 
 ENVIRONMENT:
   BTOOL_SWEEP_DIRS   Extra directories (separated like PATH) to clean of stale btool-* dirs on start
+  BTOOL_BINARY       Browser executable to launch, e.g. Firefox for zen or Chromium for brave
+                     (same as start --binary)
+  BTOOL_DOWNLOADS    Default download folder (default ~/Downloads/btool; start --downloads)
   BTOOL_SOCKET       Daemon socket (default ~/.btool.sock; created 0600)
   BTOOL_LOG          Daemon log file (default $XDG_STATE_HOME/btool/daemon.log, else
                      ~/.local/state/btool/daemon.log)

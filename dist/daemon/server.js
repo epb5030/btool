@@ -5,6 +5,11 @@ import { ShellRunner } from '../engine/shell.js';
 import { socketPath } from './paths.js';
 import { probeDaemon } from './client.js';
 export { socketPath };
+/** Actions that run in the current tab's page, so an open dialog there blocks them. */
+const PAGE_ACTIONS = new Set(['navigate', 'evaluate', 'click', 'fill', 'type', 'press', 'hover', 'select', 'scroll', 'snapshot', 'screenshot', 'elements', 'wait-for', 'viewport', 'pdf', 'upload']);
+export function describeDialog(d) {
+    return `${d.type} dialog ${JSON.stringify(d.message)}`;
+}
 /**
  * An error message as the daemon log records it: its first line, with quoted text (which can be
  * a value typed into a field, page text or a script) replaced by "…", URLs cut to their origin,
@@ -126,12 +131,48 @@ export class DaemonServer {
     }
     /** Run one request against the browser engine. Errors come back as `{ success: false }`. */
     async handle(req) {
+        // A download wait doesn't touch the page, so an open dialog doesn't block it.
+        if (!PAGE_ACTIONS.has(req.action) || (req.action === 'wait-for' && req.payload?.download))
+            return this.dispatch(req);
+        // A dialog left open (dialog mode manual) blocks the page: refuse rather than hang.
+        const blocking = this.engine.blockingDialog();
+        if (blocking) {
+            return { success: false, error: `A ${describeDialog(blocking)} is open in this tab. Answer it first: btool dialog accept [text] | dismiss (MCP: browser_dialog).` };
+        }
+        // A command that opens one (a click on a confirm button) can't finish until it is answered,
+        // so return as soon as it opens; the command's own result arrives later and is dropped.
+        const opened = this.engine.nextDialog();
+        const work = this.dispatch(req);
+        try {
+            const first = await Promise.race([work, opened.promise.then((dialog) => ({ dialog }))]);
+            if ('dialog' in first && !('success' in first)) {
+                work.catch(() => { });
+                return { success: true, data: { dialogOpened: true }, dialog: first.dialog };
+            }
+            return first;
+        }
+        finally {
+            opened.cancel();
+        }
+    }
+    async dispatch(req) {
         try {
             switch (req.action) {
                 case 'start': {
-                    const { browser = 'zen', headless = true, profile, port, restart = false } = req.payload || {};
+                    const { browser = 'zen', headless = true, profile, port, restart = false, viewport, downloadDir, binary } = req.payload || {};
                     const restarted = restart && this.engine.isActive;
-                    await this.engine.launch({ browser, headless, profile, port, restart });
+                    // The client's choice only: this daemon's own environment may date from an earlier start.
+                    await this.engine.launch({ browser, headless, profile, port, restart, downloadDir, binary: binary || null });
+                    if (viewport) {
+                        try {
+                            await this.engine.setViewport(viewport);
+                        }
+                        catch (err) {
+                            // A start that reports failure must not leave the browser running.
+                            await this.engine.close();
+                            throw err;
+                        }
+                    }
                     const actualPort = this.engine.debugPort;
                     return { success: true, data: { browser, port: actualPort, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser} (debugging port ${actualPort})` } };
                 }
@@ -246,12 +287,55 @@ export class DaemonServer {
                     return { success: true, data: res };
                 }
                 case 'status': {
-                    return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason } };
+                    return { success: true, data: { activeBrowser: this.engine.activeBrowser, port: this.engine.debugPort, pid: process.pid, socket: this.socket, lost: this.engine.lostReason, dialogs: this.engine.pendingDialogs(), dialogMode: this.engine.dialogSettings.mode, downloadDir: this.engine.downloadDir, downloads: this.engine.listDownloads().filter((d) => d.state === 'complete').length } };
                 }
                 case 'wait-for': {
-                    const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
+                    const { selector, gone, text, url, networkIdleMs, download, timeout = 30000 } = req.payload || {};
+                    if (download)
+                        return { success: true, data: { condition: 'download', download: await this.engine.waitForDownload(timeout), waited: true } };
                     const result = await this.engine.waitFor({ selector, gone, text, url, networkIdleMs }, timeout);
                     return { success: true, data: { ...result, selector, waited: true } };
+                }
+                case 'route': {
+                    const { op = 'list', route, ref } = req.payload || {};
+                    if (op === 'add')
+                        return { success: true, data: { added: await this.engine.addRoute(route), routes: this.engine.listRoutes() } };
+                    if (op === 'remove')
+                        return { success: true, data: { removed: await this.engine.removeRoutes(ref), routes: this.engine.listRoutes() } };
+                    if (op === 'list')
+                        return { success: true, data: { routes: this.engine.listRoutes() } };
+                    return { success: false, error: `Unknown route op '${op}': use add, remove or list` };
+                }
+                case 'upload': {
+                    const { selector, files } = req.payload || {};
+                    return { success: true, data: await this.engine.upload(selector, Array.isArray(files) ? files : []) };
+                }
+                case 'pdf': {
+                    const { path: target, landscape, printBackground, format } = req.payload || {};
+                    return { success: true, data: await this.engine.savePdf(target, { landscape, printBackground, format }) };
+                }
+                case 'viewport': {
+                    // payload.viewport: a Viewport to set, null to reset, absent to only read it.
+                    const payload = req.payload || {};
+                    let mobileEmulated;
+                    if ('viewport' in payload)
+                        ({ mobileEmulated } = await this.engine.setViewport(payload.viewport ?? undefined));
+                    const page = await this.engine.measureViewport();
+                    return { success: true, data: { setting: this.engine.viewportSetting ?? null, page, ...(mobileEmulated === undefined ? {} : { mobileEmulated }) } };
+                }
+                case 'dialog': {
+                    const { op = 'list', text, mode } = req.payload || {};
+                    if (op === 'accept' || op === 'dismiss') {
+                        const answered = await this.engine.answerDialog(op === 'accept', op === 'accept' ? text : undefined);
+                        return { success: true, data: { answered, accepted: op === 'accept', pending: this.engine.pendingDialogs() } };
+                    }
+                    if (op === 'mode') {
+                        this.engine.setDialogMode(mode, text);
+                        return { success: true, data: { ...this.engine.dialogSettings, pending: this.engine.pendingDialogs() } };
+                    }
+                    if (op === 'list')
+                        return { success: true, data: { ...this.engine.dialogSettings, pending: this.engine.pendingDialogs() } };
+                    return { success: false, error: `Unknown dialog op '${op}': use accept, dismiss, mode or list` };
                 }
                 case 'stop': {
                     await this.engine.close();
