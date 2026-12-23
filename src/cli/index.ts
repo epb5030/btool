@@ -307,6 +307,14 @@ export async function handleCLI(args: string[]): Promise<void> {
       break;
     }
 
+    case 'upload': {
+      const [target, ...files] = args.slice(1);
+      if (!target || files.length === 0) usage('upload');
+      const res = await send({ action: 'upload', payload: { selector: target, files: files.map((f) => path.resolve(f)) } });
+      report(res, () => `✓ Set ${res.data.files.length} file${res.data.files.length === 1 ? '' : 's'} on ${target}: ${res.data.files.map((f: any) => `${f.name} (${f.size} bytes)`).join(', ')}`);
+      break;
+    }
+
     case 'pdf': {
       let target: string | undefined;
       let format: string | undefined;
@@ -643,6 +651,7 @@ export function formatTabs(tabs: Array<{ index: number; id: string; url: string;
 }
 
 const USAGE: Record<string, string> = {
+  upload: 'btool upload <selector|id> <file>...',
   pdf: 'btool pdf [-o <path>] [--format A4|Letter|Legal|A3|A5|Tabloid] [--landscape] [--background]',
   viewport: 'btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]',
   start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--restart]',
@@ -753,6 +762,7 @@ USAGE:
   btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
   btool tabs
   btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]
+  btool upload <selector|id> <file>...
   btool pdf [-o <path>] [--format A4|Letter|...] [--landscape] [--background]
   btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]
   btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off

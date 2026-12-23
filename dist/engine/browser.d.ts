@@ -290,6 +290,17 @@ export declare class BrowserEngine {
     /** Press a key or chord ("Enter", "Escape", "Control+a", "Shift+Tab"), optionally on `target`. */
     press(chord: string, target?: string): Promise<void>;
     /** Choose options of a <select> by value or visible label; several for a multiple select. */
+    /**
+     * Set the files of an <input type=file> (#41), as choosing them in the file picker would
+     * (which automation can't drive): the browser fires input and change. Paths are resolved
+     * here, so callers pass absolute ones (the CLI and MCP resolve them in their own cwd).
+     */
+    upload(target: string, files: string[]): Promise<{
+        files: Array<{
+            name: string;
+            size: number;
+        }>;
+    }>;
     select(target: string, values: string[]): Promise<{
         selected: string[];
     }>;

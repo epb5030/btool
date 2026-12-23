@@ -120,6 +120,16 @@ export function createMcpServer(backend) {
         result: (_data, { target, waitForMs }) => ({ target, waitForMs, message: `Clicked ${target}` })
     });
     register({
+        name: 'browser_upload',
+        description: 'Set the files of an <input type=file> (the file picker itself cannot be automated). The page gets input and change events as if the user chose them.',
+        shape: {
+            target: z.string().describe('CSS selector or numeric ID from browser_elements'),
+            files: z.array(z.string()).min(1).describe('Paths of the files; more than one needs a multiple input')
+        },
+        request: ({ target, files }) => ({ action: 'upload', payload: { selector: target, files: files.map((f) => path.resolve(f)) } }),
+        result: (data) => data
+    });
+    register({
         name: 'browser_pdf',
         description: 'Save the current page as a PDF file and return its path (not the bytes). Brave must be headless.',
         shape: {

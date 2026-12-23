@@ -105,7 +105,7 @@ describe('page scripts', () => {
         if (method === 'Runtime.evaluate') {
           scripts.push(params.expression);
           // Plausible answers so each method gets past its first script.
-          return { result: { type: 'object', value: { x: 1, y: 1, covered: null, met: true, url: 'u', left: 0, top: 0, width: 1, height: 1 } } };
+          return { result: { type: 'object', objectId: 'obj-1', value: { x: 1, y: 1, covered: null, met: true, url: 'u', left: 0, top: 0, width: 1, height: 1, files: [], deviceScaleFactor: 1 } } };
         }
         return { data: Buffer.from('png').toString('base64') };
       }
@@ -124,6 +124,8 @@ describe('page scripts', () => {
     await engine.waitFor({ gone: '#a' });
     await engine.waitFor({ text: 'a\nb' });
     await engine.getA11ySnapshot();
+    await engine.upload('#f', [process.execPath]);
+    await engine.measureViewport();
     await engine.captureScreenshot(path.join(os.tmpdir(), `btool-syntax-${process.pid}.png`), { selector: '#a' });
     await (await import('node:fs/promises')).rm(path.join(os.tmpdir(), `btool-syntax-${process.pid}.png`), { force: true });
     assert.ok(scripts.length >= 14);

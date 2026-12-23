@@ -1136,6 +1136,65 @@ export class BrowserEngine {
   }
 
   /** Choose options of a <select> by value or visible label; several for a multiple select. */
+  /**
+   * Set the files of an <input type=file> (#41), as choosing them in the file picker would
+   * (which automation can't drive): the browser fires input and change. Paths are resolved
+   * here, so callers pass absolute ones (the CLI and MCP resolve them in their own cwd).
+   */
+  async upload(target: string, files: string[]): Promise<{ files: Array<{ name: string; size: number }> }> {
+    if (files.length === 0) throw new Error('Give at least one file to upload');
+    const paths = files.map((f) => path.resolve(f));
+    for (const p of paths) {
+      let stat;
+      try {
+        stat = statSync(p);
+      } catch {
+        throw new Error(`No such file: ${p}`);
+      }
+      if (!stat.isFile()) throw new Error(`Not a file: ${p}`);
+    }
+    const selector = toSelector(target);
+    const find = withDeepDom(`
+      const selector = ${JSON.stringify(selector)};
+      const el = __find(selector);
+      if (!el) throw new Error("Element not found: " + selector);
+      if (el.tagName !== 'INPUT' || el.type !== 'file') {
+        throw new Error(selector + " is " + (el.tagName === 'INPUT' ? "an <input type=" + el.type + ">" : "a <" + el.tagName.toLowerCase() + ">") + ", not an <input type=file>");
+      }
+      if (el.disabled) throw new Error("Element is disabled: " + selector);
+      if (${paths.length} > 1 && !el.multiple) throw new Error(selector + " takes one file (it has no multiple attribute)");
+      return el;
+    `);
+    if (this.bidi && this.currentContextId) {
+      const res = await this.bidi.send('script.evaluate', {
+        expression: find,
+        target: { context: this.currentContextId },
+        awaitPromise: true,
+        resultOwnership: 'root'
+      });
+      if (res?.type === 'exception') throw new Error(`Page script error: ${describeBiDiException(res.exceptionDetails)}`);
+      const sharedId = res?.result?.sharedId;
+      if (!sharedId) throw new Error(`Could not get a reference to ${selector}`);
+      await this.bidi.send('input.setFiles', { context: this.currentContextId, element: { sharedId }, files: paths });
+    } else if (this.cdp) {
+      const res = await this.cdp.send('Runtime.evaluate', { expression: find, returnByValue: false, awaitPromise: true });
+      if (res?.exceptionDetails) throw new Error(`Page script error: ${describeCDPException(res.exceptionDetails)}`);
+      const objectId = res?.result?.objectId;
+      if (!objectId) throw new Error(`Could not get a reference to ${selector}`);
+      try {
+        await this.cdp.send('DOM.setFileInputFiles', { files: paths, objectId });
+      } finally {
+        this.cdp.send('Runtime.releaseObject', { objectId }).catch(() => {});
+      }
+    } else {
+      throw this.notConnected();
+    }
+    return await this.evaluate(withDeepDom(`
+      const el = __find(${JSON.stringify(selector)});
+      return { files: Array.from(el ? el.files : []).map((f) => ({ name: f.name, size: f.size })) };
+    `));
+  }
+
   async select(target: string, values: string[]): Promise<{ selected: string[] }> {
     if (values.length === 0) throw new Error('Give at least one option value or label');
     const selector = toSelector(target);

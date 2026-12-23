@@ -6,7 +6,7 @@ import { socketPath } from './paths.js';
 import { probeDaemon } from './client.js';
 export { socketPath };
 /** Actions that run in the current tab's page, so an open dialog there blocks them. */
-const PAGE_ACTIONS = new Set(['navigate', 'evaluate', 'click', 'fill', 'type', 'press', 'hover', 'select', 'scroll', 'snapshot', 'screenshot', 'elements', 'wait-for', 'viewport', 'pdf']);
+const PAGE_ACTIONS = new Set(['navigate', 'evaluate', 'click', 'fill', 'type', 'press', 'hover', 'select', 'scroll', 'snapshot', 'screenshot', 'elements', 'wait-for', 'viewport', 'pdf', 'upload']);
 export function describeDialog(d) {
     return `${d.type} dialog ${JSON.stringify(d.message)}`;
 }
@@ -283,6 +283,10 @@ export class DaemonServer {
                     const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
                     const result = await this.engine.waitFor({ selector, gone, text, url, networkIdleMs }, timeout);
                     return { success: true, data: { ...result, selector, waited: true } };
+                }
+                case 'upload': {
+                    const { selector, files } = req.payload || {};
+                    return { success: true, data: await this.engine.upload(selector, Array.isArray(files) ? files : []) };
                 }
                 case 'pdf': {
                     const { path: target, landscape, printBackground, format } = req.payload || {};
