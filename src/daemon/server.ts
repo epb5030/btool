@@ -155,7 +155,8 @@ export class DaemonServer {
 
   /** Run one request against the browser engine. Errors come back as `{ success: false }`. */
   async handle(req: DaemonRequest): Promise<DaemonResponse> {
-    if (!PAGE_ACTIONS.has(req.action)) return this.dispatch(req);
+    // A download wait doesn't touch the page, so an open dialog doesn't block it.
+    if (!PAGE_ACTIONS.has(req.action) || (req.action === 'wait-for' && req.payload?.download)) return this.dispatch(req);
     // A dialog left open (dialog mode manual) blocks the page: refuse rather than hang.
     const blocking = this.engine.blockingDialog();
     if (blocking) {

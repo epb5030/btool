@@ -134,6 +134,12 @@ describe('dialog modes and answering by hand (#40)', () => {
     const refused = await server.handle({ action: 'click', payload: { selector: '#b' } });
     assert.match(refused.error!, /A confirm dialog "Sure\?" is open in this tab\. Answer it first/);
     assert.strictEqual(clicked, 1);
+    // A download wait doesn't touch the page, so the open dialog doesn't block it.
+    (engine as any).waitForDownload = async () => ({ path: '/d/x.csv', waitedMs: 0 });
+    const download = await server.handle({ action: 'wait-for', payload: { download: true } });
+    assert.deepStrictEqual([download.success, download.data.download.path], [true, '/d/x.csv']);
+    const pageWait = await server.handle({ action: 'wait-for', payload: { selector: '#x' } });
+    assert.strictEqual(pageWait.success, false);
     const listed = await server.handle({ action: 'dialog', payload: { op: 'list' } });
     assert.deepStrictEqual([listed.data.mode, listed.data.pending.length], ['manual', 1]);
     const answered = await server.handle({ action: 'dialog', payload: { op: 'accept' } });
