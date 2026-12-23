@@ -64,3 +64,22 @@ describe('viewport (#42)', () => {
     assert.deepStrictEqual(sent[0], ['browsingContext.setViewport', { context: 'A', viewport: null, devicePixelRatio: null }]);
   });
 });
+
+describe('viewport on Zen/Firefox with a stale tab', () => {
+  test('a context that is gone is skipped and forgotten; the current tab failing is still an error', async () => {
+    const engine = new BrowserEngine();
+    (engine as any).currentContextId = 'A';
+    (engine as any).tabOrder = ['A', 'GONE'];
+    (engine as any).bidi = {
+      send: async (_m: string, p: any) => {
+        if (p.context === 'GONE') throw new Error('BiDi Error (no such frame) in browsingContext.setViewport: Browsing Context with id GONE not found');
+        return {};
+      }
+    };
+    await engine.setViewport({ width: 800, height: 600 });
+    assert.deepStrictEqual((engine as any).tabOrder, ['A']);
+    (engine as any).currentContextId = 'GONE';
+    (engine as any).tabOrder = ['GONE'];
+    await assert.rejects(engine.setViewport({ width: 800, height: 600 }), /no such frame/);
+  });
+});

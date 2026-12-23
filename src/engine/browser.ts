@@ -531,7 +531,16 @@ export class BrowserEngine {
     if (!this.bidi && !this.cdp) throw this.notConnected();
     this.viewport = viewport ? { deviceScaleFactor: 1, ...viewport } : undefined;
     if (this.bidi) {
-      for (const context of this.tabOrder) await this.applyBiDiViewport(context);
+      for (const context of [...this.tabOrder]) {
+        try {
+          await this.applyBiDiViewport(context);
+        } catch (err: any) {
+          // A context that closed without telling us (e.g. the one Firefox makes to print a
+          // PDF): forget it rather than fail. The current tab failing is a real error.
+          if (context === this.currentContextId || !/no such frame/i.test(String(err?.message))) throw err;
+          this.onTabClosed(context);
+        }
+      }
       return { applied: this.viewportSetting, mobileEmulated: false };
     }
     for (const [, sessionId] of this.cdpSessions) await this.applyCdpViewport(sessionId);
@@ -876,7 +885,13 @@ export class BrowserEngine {
       await this.bidi.connect();
 
       // Create session
-      await this.bidi.send('session.new', { capabilities: {} });
+      // Leave dialogs to btool (#40): by default a BiDi session dismisses every prompt itself,
+      // so `dialog auto off` found nothing open and accept-mode answers never applied.
+      try {
+        await this.bidi.send('session.new', { capabilities: { alwaysMatch: { unhandledPromptBehavior: { default: 'ignore' } } } });
+      } catch {
+        await this.bidi.send('session.new', { capabilities: {} }); // a build without the capability
+      }
 
       // Get initial browsing context (top-level contexts are the tabs)
       const tree = await this.bidi.send('browsingContext.getTree', {});
