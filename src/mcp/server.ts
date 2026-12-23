@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { DEFAULT_DAEMON_TIMEOUT_MS } from '../daemon/client.js';
 import type { DaemonRequest } from '../daemon/server.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
+import { parseViewport } from '../engine/browser.js';
 import { Backend, DaemonBackend, InProcessBackend } from './backend.js';
 
 type Content = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
@@ -141,6 +142,26 @@ export function createMcpServer(backend: Backend): McpServer {
       timeoutMs: DEFAULT_DAEMON_TIMEOUT_MS + (waitForMs ?? 0)
     }),
     result: (_data, { target, waitForMs }) => ({ target, waitForMs, message: `Clicked ${target}` })
+  });
+
+  register({
+    name: 'browser_viewport',
+    description: 'Emulate a screen size for every tab (also ones opened later), or read the current one. preset mobile/tablet also emulate touch and a mobile user agent on Brave; Zen/Firefox emulate size and pixel ratio only. With no arguments, returns what the page sees.',
+    shape: {
+      preset: z.enum(['mobile', 'tablet', 'desktop', 'reset']).optional().describe('A preset, or reset to the window size'),
+      width: z.number().int().min(50).max(10000).optional().describe('CSS pixels (with height)'),
+      height: z.number().int().min(50).max(10000).optional(),
+      deviceScaleFactor: z.number().gt(0).max(10).optional().describe('Device pixel ratio (default 1, or the preset\'s)'),
+      mobile: z.boolean().optional().describe('With width/height: touch, mobile user agent and meta viewport (Brave)')
+    },
+    request: ({ preset, width, height, deviceScaleFactor, mobile }) => {
+      if (preset && (width !== undefined || height !== undefined)) throw new Error('Give either preset or width and height, not both');
+      if ((width === undefined) !== (height === undefined)) throw new Error('Give both width and height');
+      if (preset) return { action: 'viewport', payload: { viewport: parseViewport(preset, deviceScaleFactor) ?? null } };
+      if (width !== undefined) return { action: 'viewport', payload: { viewport: { width, height, deviceScaleFactor: deviceScaleFactor ?? 1, mobile: Boolean(mobile) } } };
+      return { action: 'viewport', payload: {} };
+    },
+    result: (data) => data
   });
 
   register({

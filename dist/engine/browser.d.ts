@@ -49,6 +49,17 @@ export interface WaitResult {
     waitedMs: number;
     url?: string;
 }
+export interface Viewport {
+    width: number;
+    height: number;
+    /** Device pixel ratio. Default 1. */
+    deviceScaleFactor?: number;
+    /** Touch, a mobile user agent and the mobile meta-viewport behaviour (Brave only; see setViewport). */
+    mobile?: boolean;
+}
+export declare const VIEWPORT_PRESETS: Record<string, Viewport>;
+/** "1280x800", a preset name, or "reset" (undefined). */
+export declare function parseViewport(spec: string, scale?: number): Viewport | undefined;
 export declare const DIALOG_MODES: readonly ["default", "accept", "dismiss", "manual"];
 export type DialogMode = (typeof DIALOG_MODES)[number];
 export interface PendingDialog {
@@ -120,6 +131,28 @@ export declare class BrowserEngine {
      * dismissed, the safe answer, as if the user pressed Cancel.
      */
     static acceptsDialog(kind: string): boolean;
+    private viewport;
+    get viewportSetting(): Viewport | undefined;
+    /** What the page sees: its window size and pixel ratio. */
+    measureViewport(): Promise<{
+        width: number;
+        height: number;
+        deviceScaleFactor: number;
+        touch: boolean;
+        userAgent: string;
+    }>;
+    /**
+     * Emulate a screen size for every tab, the ones opened later included (undefined resets).
+     * Brave: Emulation.setDeviceMetricsOverride, plus touch and a mobile user agent with
+     * `mobile`. Zen/Firefox: browsingContext.setViewport, size and pixel ratio only.
+     */
+    setViewport(viewport: Viewport | undefined): Promise<{
+        applied: Viewport | undefined;
+        mobileEmulated: boolean;
+    }>;
+    private applyBiDiViewport;
+    private originalUserAgent;
+    private applyCdpViewport;
     private dialogMode;
     private dialogPromptText;
     private pending;

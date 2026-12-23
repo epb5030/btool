@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { DaemonClient, DEFAULT_DAEMON_TIMEOUT_MS, rotateLogIfLarge } from '../daemon/client.js';
 import { DaemonServer, describeDialog } from '../daemon/server.js';
+import { parseViewport } from '../engine/browser.js';
 import { logPath, socketPath } from '../daemon/paths.js';
 import { installShutdownHandlers } from '../engine/lifecycle.js';
 /** A timestamped line on stderr, which the spawned daemon sends to its log file. */
@@ -12,7 +13,8 @@ function daemonLog(msg) {
 }
 /** The flags that take a value, per command (only these are parsed as flags there). */
 const VALUE_FLAGS = {
-    start: ['--browser', '--profile', '--port'],
+    start: ['--browser', '--profile', '--port', '--viewport'],
+    viewport: ['--scale'],
     screenshot: ['-o', '--output', '--selector', '-s'],
     click: ['--wait-for', '-w'],
     type: ['--delay'],
@@ -56,6 +58,7 @@ export async function handleCLI(args) {
             let profile;
             let port; // default: the browser picks a free port
             let restart = false;
+            let viewport;
             for (let i = 1; i < args.length; i++) {
                 if (args[i] === '--browser' && args[i + 1]) {
                     browser = args[++i];
@@ -79,6 +82,14 @@ export async function handleCLI(args) {
                 else if (args[i] === '--restart') {
                     restart = true;
                 }
+                else if (args[i] === '--viewport' && args[i + 1]) {
+                    try {
+                        viewport = parseViewport(args[++i]);
+                    }
+                    catch (err) {
+                        usage('start', err.message);
+                    }
+                }
             }
             try {
                 // Spawns the daemon if needed, recovering from a stale socket left by a crashed one.
@@ -90,7 +101,7 @@ export async function handleCLI(args) {
             }
             const res = await send({
                 action: 'start',
-                payload: { browser, headless, profile, port, restart }
+                payload: { browser, headless, profile, port, restart, viewport }
             });
             if (res.success) {
                 console.log(`✓ ${res.data?.restarted ? 'Restarted' : 'Started'} session with ${browser} (headless: ${headless}, debugging port: ${res.data?.port})`);
@@ -309,6 +320,42 @@ export async function handleCLI(args) {
             // The daemon answers only after the post-click wait, so give the request that long on top.
             const res = await send({ action: 'click', payload: { selector, waitForMs, ...opts } }, DEFAULT_DAEMON_TIMEOUT_MS + waitForMs);
             report(res, () => `✓ Clicked element: ${selector}`);
+            break;
+        }
+        case 'viewport': {
+            const rest = args.slice(1);
+            let scale;
+            const at = rest.indexOf('--scale');
+            if (at >= 0) {
+                scale = Number(rest[at + 1]);
+                if (!(scale > 0 && scale <= 10))
+                    usage('viewport', `bad --scale '${rest[at + 1] ?? ''}': use a number above 0, up to 10`);
+                rest.splice(at, 2);
+            }
+            if (rest.length > 1)
+                usage('viewport');
+            let payload = {};
+            if (rest[0]) {
+                try {
+                    payload = { viewport: parseViewport(rest[0], scale) ?? null };
+                }
+                catch (err) {
+                    usage('viewport', err.message);
+                }
+            }
+            const res = await send({ action: 'viewport', payload });
+            report(res, () => {
+                const { setting, page, mobileEmulated } = res.data;
+                const now = `${page.width}x${page.height} at ${page.deviceScaleFactor}x${page.touch ? ', touch' : ''}`;
+                if (!('viewport' in payload))
+                    return `Viewport: ${setting ? `${setting.width}x${setting.height} @${setting.deviceScaleFactor}x${setting.mobile ? ' mobile' : ''}` : 'not set (the window size)'}; the page sees ${now}`;
+                if (!setting)
+                    return `✓ Viewport reset; the page sees ${now}`;
+                let note = setting.mobile && !mobileEmulated ? '\n  (Zen/Firefox: size and pixel ratio only; no touch or mobile user agent)' : '';
+                if (setting.mobile && mobileEmulated && page.width !== setting.width)
+                    note += `\n  (the page has no <meta name=viewport>, so it lays out ${page.width}px wide, as on a phone)`;
+                return `✓ Viewport ${setting.width}x${setting.height} @${setting.deviceScaleFactor}x${setting.mobile ? ' mobile' : ''}; the page sees ${now}${note}`;
+            });
             break;
         }
         case 'dialog': {
@@ -617,6 +664,8 @@ export function formatTabs(tabs) {
     return tabs.map((t) => `${t.active ? '*' : ' '} [${t.index}] ${t.title || '(untitled)'} — ${t.url}${t.opener ? '  (popup)' : ''}`).join('\n');
 }
 const USAGE = {
+    viewport: 'btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]',
+    start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--restart]',
     dialog: 'btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]',
     tab: 'btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off',
     click: 'btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]',
@@ -706,7 +755,8 @@ btool - Cross-browser CLI & MCP Automation Tool
 Targeting Zen Browser, Firefox, and Brave with CLI Execution
 
 USAGE:
-  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>] [--restart]
+  btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <number>]
+              [--viewport WxH|mobile|tablet|desktop] [--restart]
   btool navigate <url>
   btool snapshot [--a11y] [--json]
   btool elements
@@ -716,6 +766,7 @@ USAGE:
   btool network [--failed] [--clear]
   btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
   btool tabs
+  btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]
   btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]
   btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off
   btool hover <selector|id> [--force]

@@ -1,4 +1,4 @@
-import type { PendingDialog } from '../engine/browser.js';
+import { type PendingDialog } from '../engine/browser.js';
 /**
  * The value flag left without a value at the end of the line, if any. Only the command's own
  * flags count, so text that looks like a flag (type '#q' -t) is still text.

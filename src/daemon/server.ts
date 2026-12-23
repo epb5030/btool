@@ -1,6 +1,6 @@
 import * as net from 'node:net';
 import * as fs from 'node:fs';
-import { BrowserEngine, PendingDialog } from '../engine/browser.js';
+import { BrowserEngine, PendingDialog, Viewport } from '../engine/browser.js';
 import { ShellRunner } from '../engine/shell.js';
 import { socketPath } from './paths.js';
 import { probeDaemon } from './client.js';
@@ -8,12 +8,12 @@ import { probeDaemon } from './client.js';
 export { socketPath };
 
 export interface DaemonRequest {
-  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog';
+  action: 'start' | 'stop' | 'navigate' | 'evaluate' | 'click' | 'fill' | 'type' | 'press' | 'hover' | 'select' | 'scroll' | 'tabs' | 'tab' | 'snapshot' | 'screenshot' | 'elements' | 'cookies-get' | 'cookies-save' | 'cookies-load' | 'logs' | 'network' | 'exec' | 'status' | 'wait-for' | 'dialog' | 'viewport';
   payload?: any;
 }
 
 /** Actions that run in the current tab's page, so an open dialog there blocks them. */
-const PAGE_ACTIONS = new Set<string>(['navigate', 'evaluate', 'click', 'fill', 'type', 'press', 'hover', 'select', 'scroll', 'snapshot', 'screenshot', 'elements', 'wait-for']);
+const PAGE_ACTIONS = new Set<string>(['navigate', 'evaluate', 'click', 'fill', 'type', 'press', 'hover', 'select', 'scroll', 'snapshot', 'screenshot', 'elements', 'wait-for', 'viewport']);
 
 export function describeDialog(d: PendingDialog): string {
   return `${d.type} dialog ${JSON.stringify(d.message)}`;
@@ -181,9 +181,10 @@ export class DaemonServer {
     try {
       switch (req.action) {
         case 'start': {
-          const { browser = 'zen', headless = true, profile, port, restart = false } = req.payload || {};
+          const { browser = 'zen', headless = true, profile, port, restart = false, viewport } = req.payload || {};
           const restarted = restart && this.engine.isActive;
           await this.engine.launch({ browser, headless, profile, port, restart });
+          if (viewport) await this.engine.setViewport(viewport as Viewport);
           const actualPort = this.engine.debugPort;
           return { success: true, data: { browser, port: actualPort, restarted, message: `${restarted ? 'Restarted' : 'Launched'} ${browser} (debugging port ${actualPort})` } };
         }
@@ -301,6 +302,14 @@ export class DaemonServer {
           const { selector, gone, text, url, networkIdleMs, timeout = 30000 } = req.payload || {};
           const result = await this.engine.waitFor({ selector, gone, text, url, networkIdleMs }, timeout);
           return { success: true, data: { ...result, selector, waited: true } };
+        }
+        case 'viewport': {
+          // payload.viewport: a Viewport to set, null to reset, absent to only read it.
+          const payload = req.payload || {};
+          let mobileEmulated: boolean | undefined;
+          if ('viewport' in payload) ({ mobileEmulated } = await this.engine.setViewport(payload.viewport ?? undefined));
+          const page = await this.engine.measureViewport();
+          return { success: true, data: { setting: this.engine.viewportSetting ?? null, page, ...(mobileEmulated === undefined ? {} : { mobileEmulated }) } };
         }
         case 'dialog': {
           const { op = 'list', text, mode } = req.payload || {};

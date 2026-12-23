@@ -134,6 +134,38 @@ export interface WaitResult {
 /** A wait that can't succeed by retrying (e.g. an invalid selector). */
 class WaitAbort extends Error {}
 
+export interface Viewport {
+  width: number;
+  height: number;
+  /** Device pixel ratio. Default 1. */
+  deviceScaleFactor?: number;
+  /** Touch, a mobile user agent and the mobile meta-viewport behaviour (Brave only; see setViewport). */
+  mobile?: boolean;
+}
+
+export const VIEWPORT_PRESETS: Record<string, Viewport> = {
+  mobile: { width: 390, height: 844, deviceScaleFactor: 3, mobile: true },
+  tablet: { width: 820, height: 1180, deviceScaleFactor: 2, mobile: true },
+  desktop: { width: 1280, height: 800, deviceScaleFactor: 1 }
+};
+
+/** "1280x800", a preset name, or "reset" (undefined). */
+export function parseViewport(spec: string, scale?: number): Viewport | undefined {
+  const s = spec.trim().toLowerCase();
+  if (s === 'reset') return undefined;
+  const preset = VIEWPORT_PRESETS[s];
+  if (preset) return scale === undefined ? { ...preset } : { ...preset, deviceScaleFactor: scale };
+  const m = /^(\d{2,5})\s*[x×]\s*(\d{2,5})$/.exec(s);
+  if (!m) throw new Error(`Bad viewport '${spec}': use WIDTHxHEIGHT (e.g. 1280x800), ${Object.keys(VIEWPORT_PRESETS).join(', ')} or reset`);
+  const width = Number(m[1]);
+  const height = Number(m[2]);
+  if (width < 50 || height < 50 || width > 10000 || height > 10000) throw new Error(`Viewport ${width}x${height} is out of range (50 to 10000)`);
+  if (scale !== undefined && !(scale > 0 && scale <= 10)) throw new Error(`Bad scale ${scale}: use a number above 0, up to 10`);
+  return { width, height, deviceScaleFactor: scale ?? 1 };
+}
+
+const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+
 export const DIALOG_MODES = ['default', 'accept', 'dismiss', 'manual'] as const;
 export type DialogMode = (typeof DIALOG_MODES)[number];
 
@@ -242,6 +274,71 @@ export class BrowserEngine {
    */
   static acceptsDialog(kind: string): boolean {
     return kind === 'alert' || kind === 'beforeunload';
+  }
+
+  // ---- Viewport (#42) ----
+
+  private viewport: Viewport | undefined;
+
+  get viewportSetting(): Viewport | undefined {
+    return this.viewport ? { ...this.viewport } : undefined;
+  }
+
+  /** What the page sees: its window size and pixel ratio. */
+  async measureViewport(): Promise<{ width: number; height: number; deviceScaleFactor: number; touch: boolean; userAgent: string }> {
+    return this.evaluate('({ width: innerWidth, height: innerHeight, deviceScaleFactor: devicePixelRatio, touch: navigator.maxTouchPoints > 0, userAgent: navigator.userAgent })');
+  }
+
+  /**
+   * Emulate a screen size for every tab, the ones opened later included (undefined resets).
+   * Brave: Emulation.setDeviceMetricsOverride, plus touch and a mobile user agent with
+   * `mobile`. Zen/Firefox: browsingContext.setViewport, size and pixel ratio only.
+   */
+  async setViewport(viewport: Viewport | undefined): Promise<{ applied: Viewport | undefined; mobileEmulated: boolean }> {
+    if (!this.bidi && !this.cdp) throw this.notConnected();
+    this.viewport = viewport ? { deviceScaleFactor: 1, ...viewport } : undefined;
+    if (this.bidi) {
+      for (const context of this.tabOrder) await this.applyBiDiViewport(context);
+      return { applied: this.viewportSetting, mobileEmulated: false };
+    }
+    for (const [, sessionId] of this.cdpSessions) await this.applyCdpViewport(sessionId);
+    return { applied: this.viewportSetting, mobileEmulated: Boolean(this.viewport?.mobile) };
+  }
+
+  private async applyBiDiViewport(context: string): Promise<void> {
+    const v = this.viewport;
+    await this.bidi!.send('browsingContext.setViewport', {
+      context,
+      viewport: v ? { width: v.width, height: v.height } : null,
+      devicePixelRatio: v ? v.deviceScaleFactor ?? 1 : null
+    });
+  }
+
+  private originalUserAgent: string | undefined;
+
+  private async applyCdpViewport(sessionId: string): Promise<void> {
+    const cdp = this.cdp!;
+    const v = this.viewport;
+    if (!v) {
+      await cdp.send('Emulation.clearDeviceMetricsOverride', {}, { sessionId });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false }, { sessionId });
+      if (this.originalUserAgent) await cdp.send('Emulation.setUserAgentOverride', { userAgent: this.originalUserAgent }, { sessionId });
+      return;
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: v.width,
+      height: v.height,
+      deviceScaleFactor: v.deviceScaleFactor ?? 1,
+      mobile: Boolean(v.mobile)
+    }, { sessionId });
+    await cdp.send('Emulation.setTouchEmulationEnabled', v.mobile ? { enabled: true, maxTouchPoints: 5 } : { enabled: false }, { sessionId });
+    if (v.mobile || this.originalUserAgent) {
+      if (!this.originalUserAgent) {
+        const version = await cdp.send('Browser.getVersion', {}, { browserLevel: true });
+        this.originalUserAgent = String(version?.userAgent ?? '');
+      }
+      await cdp.send('Emulation.setUserAgentOverride', { userAgent: v.mobile ? MOBILE_USER_AGENT : this.originalUserAgent }, { sessionId });
+    }
   }
 
   // ---- Dialogs (#34, #40) ----
@@ -632,6 +729,8 @@ export class BrowserEngine {
     await cdp.send('Network.enable');
     // Log.entryAdded: the browser's own messages (CSP violations, failed loads, deprecations).
     await cdp.send('Log.enable');
+    // A tab opened after `viewport` gets the same size.
+    if (this.viewport && cdp.sessionId) await this.applyCdpViewport(cdp.sessionId);
   }
 
   // ---- Tabs ----
@@ -757,6 +856,7 @@ export class BrowserEngine {
       : await this.resolveTab(ref);
     if (this.bidi) {
       this.currentContextId = tab.id;
+      if (this.viewport) await this.applyBiDiViewport(tab.id).catch(() => {});
       try {
         await this.bidi.send('browsingContext.activate', { context: tab.id });
       } catch {
@@ -1740,6 +1840,8 @@ export class BrowserEngine {
     this.cdpAttached.clear();
     this.sessionTarget.clear();
     this.pending = [];
+    this.viewport = undefined;
+    this.originalUserAgent = undefined;
     this.frameParent.clear();
   }
 }
