@@ -17,6 +17,7 @@ function daemonLog(msg: string): void {
 const VALUE_FLAGS: Record<string, string[]> = {
   start: ['--browser', '--profile', '--port', '--viewport'],
   viewport: ['--scale'],
+  pdf: ['-o', '--output', '--format'],
   screenshot: ['-o', '--output', '--selector', '-s'],
   click: ['--wait-for', '-w'],
   type: ['--delay'],
@@ -303,6 +304,29 @@ export async function handleCLI(args: string[]): Promise<void> {
         DEFAULT_DAEMON_TIMEOUT_MS + waitForMs
       );
       report(res, () => `✓ Clicked element: ${selector}`);
+      break;
+    }
+
+    case 'pdf': {
+      let target: string | undefined;
+      let format: string | undefined;
+      let landscape = false;
+      let printBackground = false;
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i];
+        if (a === '-o' || a === '--output') target = args[++i];
+        else if (a === '--format') format = args[++i];
+        else if (a === '--landscape') landscape = true;
+        else if (a === '--background') printBackground = true;
+        else if (!target && !a.startsWith('-')) target = a;
+        else usage('pdf', `unknown option '${a}'`);
+      }
+      const res = await send({ action: 'pdf', payload: { path: target === undefined ? undefined : path.resolve(target), format, landscape, printBackground } });
+      report(res, () => {
+        const d = res.data;
+        const kb = `${Math.max(1, Math.round(d.bytes / 1024))} KB`;
+        return `✓ PDF saved: ${d.path} (${d.pages ? `${d.pages} page${d.pages === 1 ? '' : 's'}, ` : ''}${kb})${d.temporary ? ' (temporary: removed by btool stop; use -o to keep it)' : ''}`;
+      });
       break;
     }
 
@@ -619,6 +643,7 @@ export function formatTabs(tabs: Array<{ index: number; id: string; url: string;
 }
 
 const USAGE: Record<string, string> = {
+  pdf: 'btool pdf [-o <path>] [--format A4|Letter|Legal|A3|A5|Tabloid] [--landscape] [--background]',
   viewport: 'btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]',
   start: 'btool start [--browser zen|firefox|brave] [--headless|--headful] [--profile <name|path>] [--port <n>] [--viewport WxH|mobile|tablet|desktop] [--restart]',
   dialog: 'btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]',
@@ -728,6 +753,7 @@ USAGE:
   btool click <selector|id> [--wait-for <ms>] [--double] [--right|--middle] [--force] [--js]
   btool tabs
   btool viewport [WIDTHxHEIGHT | mobile | tablet | desktop | reset] [--scale <n>]
+  btool pdf [-o <path>] [--format A4|Letter|...] [--landscape] [--background]
   btool dialog [list] | accept [text] | dismiss | auto default|accept|dismiss|off [prompt text]
   btool tab <n|id> | tab new [url] | tab close [n|id] | tab follow on|off
   btool hover <selector|id> [--force]

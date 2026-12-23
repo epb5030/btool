@@ -166,6 +166,24 @@ export function parseViewport(spec: string, scale?: number): Viewport | undefine
 
 const MOBILE_USER_AGENT = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
 
+/** Paper sizes in inches (CDP); BiDi takes centimetres. */
+export const PAPER_FORMATS: Record<string, { width: number; height: number }> = {
+  a4: { width: 8.27, height: 11.69 },
+  a3: { width: 11.69, height: 16.54 },
+  a5: { width: 5.83, height: 8.27 },
+  letter: { width: 8.5, height: 11 },
+  legal: { width: 8.5, height: 14 },
+  tabloid: { width: 11, height: 17 }
+};
+
+export interface PdfOptions {
+  landscape?: boolean;
+  /** Print background colours and images. Default false, as in a browser's print dialog. */
+  printBackground?: boolean;
+  /** A key of PAPER_FORMATS (any case). Default letter. */
+  format?: string;
+}
+
 export const DIALOG_MODES = ['default', 'accept', 'dismiss', 'manual'] as const;
 export type DialogMode = (typeof DIALOG_MODES)[number];
 
@@ -1796,6 +1814,55 @@ export class BrowserEngine {
     } finally {
       this.closing = false;
     }
+  }
+
+  /**
+   * Save the current page as a PDF (#43). With no path, it goes to the session's temp dir,
+   * like a screenshot, and is removed on stop. Brave can only print headless.
+   */
+  async savePdf(outputPath?: string, options: PdfOptions = {}): Promise<{ path: string; temporary?: boolean; bytes: number; pages?: number }> {
+    const formatName = (options.format ?? 'letter').toLowerCase();
+    const paper = PAPER_FORMATS[formatName];
+    if (!paper) throw new Error(`Unknown paper format '${options.format}': use ${Object.keys(PAPER_FORMATS).map((f) => f[0].toUpperCase() + f.slice(1)).join(', ')}`);
+    let data: string | undefined;
+    if (this.bidi && this.currentContextId) {
+      const cm = (inches: number) => Math.round(inches * 2.54 * 100) / 100;
+      const res = await this.bidi.send('browsingContext.print', {
+        context: this.currentContextId,
+        orientation: options.landscape ? 'landscape' : 'portrait',
+        background: Boolean(options.printBackground),
+        page: { width: cm(paper.width), height: cm(paper.height) }
+      });
+      data = res?.data;
+    } else if (this.cdp) {
+      try {
+        const res = await this.cdp.send('Page.printToPDF', {
+          landscape: Boolean(options.landscape),
+          printBackground: Boolean(options.printBackground),
+          paperWidth: paper.width,
+          paperHeight: paper.height
+        });
+        data = res?.data;
+      } catch (err: any) {
+        if (/not implemented|printToPDF is not available/i.test(String(err?.message))) {
+          throw new Error('Brave can only save PDFs when headless: start it without --headful');
+        }
+        throw err;
+      }
+    } else {
+      throw this.notConnected();
+    }
+    if (!data) throw new Error('The browser returned no PDF data');
+    const bytes = Buffer.from(data, 'base64');
+    const temporary = !outputPath;
+    const target = outputPath ? path.resolve(outputPath) : path.join(await this.shotsDir(), `page-${Date.now()}.pdf`);
+    await fs.writeFile(target, bytes);
+    // A rough page count: each page object is "/Type /Page" (not /Pages).
+    const pages = (bytes.toString('latin1').match(/\/Type\s*\/Page(?![s\w])/g) || []).length || undefined;
+    const result: { path: string; temporary?: boolean; bytes: number; pages?: number } = { path: target, bytes: bytes.length };
+    if (temporary) result.temporary = true;
+    if (pages) result.pages = pages;
+    return result;
   }
 
   private shots: Promise<string> | null = null;

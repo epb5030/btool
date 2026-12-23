@@ -60,6 +60,18 @@ export interface Viewport {
 export declare const VIEWPORT_PRESETS: Record<string, Viewport>;
 /** "1280x800", a preset name, or "reset" (undefined). */
 export declare function parseViewport(spec: string, scale?: number): Viewport | undefined;
+/** Paper sizes in inches (CDP); BiDi takes centimetres. */
+export declare const PAPER_FORMATS: Record<string, {
+    width: number;
+    height: number;
+}>;
+export interface PdfOptions {
+    landscape?: boolean;
+    /** Print background colours and images. Default false, as in a browser's print dialog. */
+    printBackground?: boolean;
+    /** A key of PAPER_FORMATS (any case). Default letter. */
+    format?: string;
+}
 export declare const DIALOG_MODES: readonly ["default", "accept", "dismiss", "manual"];
 export type DialogMode = (typeof DIALOG_MODES)[number];
 export interface PendingDialog {
@@ -402,6 +414,16 @@ export declare class BrowserEngine {
      */
     private static terminate;
     close(): Promise<void>;
+    /**
+     * Save the current page as a PDF (#43). With no path, it goes to the session's temp dir,
+     * like a screenshot, and is removed on stop. Brave can only print headless.
+     */
+    savePdf(outputPath?: string, options?: PdfOptions): Promise<{
+        path: string;
+        temporary?: boolean;
+        bytes: number;
+        pages?: number;
+    }>;
     private shots;
     /** Cached as a promise, so screenshots taken at the same time share one dir. */
     private shotsDir;

@@ -145,6 +145,22 @@ export function createMcpServer(backend: Backend): McpServer {
   });
 
   register({
+    name: 'browser_pdf',
+    description: 'Save the current page as a PDF file and return its path (not the bytes). Brave must be headless.',
+    shape: {
+      path: z.string().optional().describe('File to write. Default: a temp file removed by browser_stop'),
+      format: z.enum(['A4', 'A3', 'A5', 'Letter', 'Legal', 'Tabloid']).optional().default('Letter'),
+      landscape: z.boolean().optional().default(false),
+      printBackground: z.boolean().optional().default(false).describe('Include background colours and images')
+    },
+    request: ({ path: file, format, landscape, printBackground }) => ({
+      action: 'pdf',
+      payload: { path: file === undefined ? undefined : path.resolve(file), format, landscape, printBackground }
+    }),
+    result: (data) => ({ ...data, message: `PDF saved to ${data?.path}${data?.temporary ? ' (temporary: removed by browser_stop; pass path to keep it)' : ''}` })
+  });
+
+  register({
     name: 'browser_viewport',
     description: 'Emulate a screen size for every tab (also ones opened later), or read the current one. preset mobile/tablet also emulate touch and a mobile user agent on Brave; Zen/Firefox emulate size and pixel ratio only. With no arguments, returns what the page sees.',
     shape: {
